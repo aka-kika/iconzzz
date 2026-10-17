@@ -1,0 +1,130 @@
+import AppKit
+
+/// The keys that act on the library without a menu item: Space, the arrows,
+/// Return and Escape — and ⌘?, which the system would otherwise take. None
+/// of them fire while you type in a field (the search field included), while
+/// a control that uses the key has focus, or while a sheet or alert is up.
+/// With the sidebar list focused only Space and Esc get through, so the
+/// arrows never move in two places at once.
+@MainActor
+enum KeyboardRouter {
+    static func handle(_ event: NSEvent, store: IconLibraryStore?) -> NSEvent? {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        // ⌘? — macOS would open the Help menu's search; here it opens the
+        // shortcut list instead, which is the help this app has. ⌘/ too: it is
+        // the same key, and easy to press without Shift.
+        if modifiers.contains(.command), !modifiers.contains(.option), !modifiers.contains(.control),
+           event.keyCode == 44 || ["?", "/"].contains(event.charactersIgnoringModifiers ?? "") {
+            post(.showShortcuts)
+            return nil
+        }
+
+        // Alerts, sheets and other windows (Settings, About) keep every key.
+        guard modifiers.isEmpty,
+              let window = event.window,
+              window.attachedSheet == nil,
+              NSApp.modalWindow == nil,
+              window === NSApp.mainWindow,
+              isLibraryWindow(window) else { return event }
+
+        // While the shortcut list is up, Esc closes it and the other plain
+        // keys do nothing — they would act on the grid hidden behind it.
+        if let store, store.isShowingShortcuts {
+            if event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 {
+                store.isShowingShortcuts = false
+            }
+            return nil
+        }
+
+        guard !isEditingText(in: window) else { return event }
+
+        // The sidebar list keeps its own arrows and Return (moving between
+        // rows), so only Space and Esc reach the library from there. Other
+        // controls with focus (a slider, a picker) keep every key.
+        if window.firstResponder is NSTableView {
+            guard event.keyCode == 49 || event.keyCode == 53 else { return event }
+        } else if window.firstResponder is NSControl {
+            return event
+        }
+
+        switch event.keyCode {
+        case 49: // Space — Default → Dark → Mono.
+            post(.toggleAppearance)
+            return nil
+        case 123: // ←
+            store?.moveSelection(by: -1)
+            return nil
+        case 124: // →
+            store?.moveSelection(by: 1)
+            return nil
+        case 125: // ↓
+            store?.moveSelection(by: store?.gridColumnCount ?? 1)
+            return nil
+        case 126: // ↑
+            store?.moveSelection(by: -(store?.gridColumnCount ?? 1))
+            return nil
+        case 36, 76: // Return — edit the name, like Finder.
+            guard store?.selectedItem != nil else { return event }
+            post(.editName)
+            return nil
+        case 53: // Escape — clear the colour, then the search.
+            return closeFilter(store: store) ? nil : event
+        default:
+            return event
+        }
+    }
+
+    /// Clears the colour filter, or else the search text; false when neither
+    /// was on.
+    static func closeFilter(store: IconLibraryStore?) -> Bool {
+        guard let store else { return false }
+        if store.colorQuery != nil {
+            store.colorQuery = nil
+            return true
+        }
+        if !store.searchText.isEmpty {
+            store.searchText = ""
+            return true
+        }
+        return false
+    }
+
+    /// True when the keystroke belongs to a field the user is typing in.
+    static func isEditingText(in window: NSWindow?) -> Bool {
+        switch window?.firstResponder {
+        case let textView as NSTextView:
+            // Selectable text (About, a path in Settings) counts while some
+            // of it is selected, so ⌘C copies the text, not the icon.
+            return textView.isEditable || textView.selectedRange().length > 0
+        case is NSText, is NSTextField:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// For Edit-menu commands that mean one thing in a text field and another
+    /// on the grid (Copy, Paste, Select All, Undo). In About and Settings
+    /// they always belong to that window, never to the icons.
+    static var isEditingTextNow: Bool {
+        guard let window = NSApp.keyWindow else { return false }
+        return !isLibraryWindow(window) || isEditingText(in: window)
+    }
+
+    /// The library window, not About or Settings. Both of those can become
+    /// the main window too, so being main is not enough.
+    static func isLibraryWindow(_ window: NSWindow) -> Bool {
+        let identifier = window.identifier?.rawValue ?? ""
+        return identifier != "about" && !identifier.localizedCaseInsensitiveContains("settings")
+    }
+
+    /// Hands a standard action (copy:, paste:…) to whatever has focus.
+    static func forward(_ action: Selector) {
+        NSApp.sendAction(action, to: nil, from: nil)
+    }
+
+    private static func post(_ name: Notification.Name) {
+        NotificationCenter.default.post(name: name, object: nil)
+    }
+}

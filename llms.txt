@@ -1,0 +1,22 @@
+# iconzzz
+
+> iconzzz is a native macOS app (SwiftUI, macOS 26+, Apple silicon) for cropping, naming and organizing app icons. It crops images to Apple's continuous-squircle icon shape, names them on-device with Apple Intelligence (Foundation Models), groups icons into collections, searches by name, meaning or colour, exports Xcode and macOS icon sets, and works both ways with Apple's Icon Composer for Liquid Glass icons in Default, Dark and Mono. Made by Kika (akakika.com).
+
+## Docs
+
+- [README](README.md): what it is, features, install, FAQ
+- [Full guide](docs/GUIDE.md): every feature in detail, with keyboard shortcuts
+- [Build from source](README.md#build-from-source): building and releasing
+- [Changelog](CHANGELOG.md): release history
+- [Decisions](DECISIONS.md): why it works the way it does
+
+## Facts
+
+- Platform: macOS 26 or later, Apple silicon. Apple Intelligence naming needs macOS 27.
+- Privacy: all processing is on-device; no images are uploaded.
+- Window: a standard macOS three-column layout — sidebar (Active, All Icons, Used, Collections, colour filter), icon grid, hideable inspector — with a customizable toolbar.
+- Collections: named groups of icons stored in icons.meta.json; an icon can be in several.
+- Library: one folder, ~/Pictures/iconzzz by default, changeable in Settings › General.
+- Import formats: PNG, JPEG, WebP, HEIC, TIFF.
+- Export: AppIcon.appiconset, AppIcon.iconset, AppIcon.icns; for Icon Composer icons also the .icon document, a Dark .icns and six renditions.
+- Download: https://github.com/aka-kika/iconzzz/releases/latest

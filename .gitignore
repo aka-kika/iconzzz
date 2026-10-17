@@ -1,0 +1,24 @@
+.DS_Store
+
+# Swift build output
+native-swiftui/.build/
+native-swiftui/dist/
+
+# Icon library assets — 3+ GB of binaries, backed up by Time Machine, not git.
+collection/
+output/
+done/
+input/
+export/
+
+# Icon Composer documents — library data, like the folders above
+icon-composer/
+
+# Metadata snapshots and rename logs written by the app
+backups/
+
+# Uncropped originals the crop is rendered from (hard links into done/ where possible)
+originals/
+
+# The library itself is personal data, not part of the app.
+icons.meta.json

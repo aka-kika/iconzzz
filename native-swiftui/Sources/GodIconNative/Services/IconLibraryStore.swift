@@ -1,0 +1,1022 @@
+import AppKit
+import Foundation
+
+@MainActor
+final class IconLibraryStore: ObservableObject {
+    @Published private(set) var items: [IconItem] = [] {
+        didSet { searchTexts = nil }
+    }
+    @Published var metadata: IconMetadata = .empty {
+        didSet { searchTexts = nil }
+    }
+    /// Each icon's search text, built once after items or metadata change
+    /// rather than for every icon on every keystroke.
+    private var searchTexts: [String: String]?
+    @Published var selectedID: String?
+    @Published var selectedIDs: Set<String> = []
+    /// What the sidebar shows. Switching keeps the selected icon only when
+    /// it is still on screen, so the inspector never shows an icon that is
+    /// not in the grid.
+    @Published var selection: LibraryFilter = .active {
+        didSet {
+            guard selection != oldValue else { return }
+            UserDefaults.standard.set(selection.storageValue, forKey: Self.sidebarKey)
+            let visible = visibleItems
+            if let selectedID, visible.contains(where: { $0.id == selectedID }) {
+                selectedIDs.formIntersection(visible.map(\.id))
+                return
+            }
+            if let first = visible.first {
+                select(first)
+            } else {
+                selectedID = nil
+                selectedIDs = []
+            }
+        }
+    }
+    @Published var statusText = "Loading..."
+    @Published var cropDraftName = ""
+    @Published var cropSettings = CropSettings.default
+    /// A different original picked with Start Over from Imported Original,
+    /// held until Save. Selecting another icon drops it.
+    @Published var cropDraftSource: URL?
+    @Published private(set) var canUndo = false
+    /// True while the on-device model is looking at an icon.
+    @Published var isSuggestingName = false
+
+    /// Name imported icons from what they look like, using Apple Intelligence.
+    @Published var namesNewIconsWithAI: Bool {
+        didSet { UserDefaults.standard.set(namesNewIconsWithAI, forKey: Self.aiNamingKey) }
+    }
+
+    private static let aiNamingKey = "namesNewIconsWithAI"
+    private static let sidebarKey = "sidebarSelection"
+    /// The sidebar row to bring back once the library has loaded.
+    private var restoredSelection: LibraryFilter? = LibraryFilter(storageValue: UserDefaults.standard.string(forKey: "sidebarSelection"))
+
+    /// True while an Icon Composer save is being rendered back in.
+    @Published private(set) var isRenderingComposer = false
+    /// Filters the grid by name, former names, description and source file.
+    @Published var searchText = ""
+    /// The keyboard shortcut list is over the window.
+    @Published var isShowingShortcuts = false
+    /// Tiles per row right now, so the arrow keys can move up and down.
+    var gridColumnCount = 1
+    /// The colour bar's search, if any. Combines with the text search.
+    @Published var colorQuery: ColorQuery?
+    /// Each icon's main colours, from `ColorIndex`. Filled in the background.
+    @Published var colorProfiles: [String: [ColorSwatch]] = [:]
+    var colorIndexTask: Task<Void, Never>?
+    /// Set while the whole library is being named; drives the progress bar.
+    @Published var libraryNaming: LibraryNamingProgress?
+    var libraryNamingTask: Task<Void, Never>?
+
+    private var undoAction: (() async -> Void)?
+    /// The on-disk modification date of icons.meta.json as of our last read or
+    /// write. reload() only re-reads the file when it differs — i.e. when
+    /// something outside the app changed it — so in-memory changes that have
+    /// not been saved yet are never thrown away by a reload.
+    private var metadataSyncDate: Date?
+    /// The selected icon's name before moveIcon renamed it, until the next reload.
+    var renamedSelectionName: String?
+    /// icons.meta.json exists but the last attempt to read it failed. Nothing
+    /// is saved over it until a reload reads it.
+    private var metadataUnreadable = false
+
+    enum MetadataError: LocalizedError {
+        case unreadable
+        var errorDescription: String? {
+            "icons.meta.json could not be read, so nothing was saved over it. Quit and reopen iconzzz."
+        }
+    }
+
+    /// Settings key: lift the subject onto its own layer for new Icon Composer
+    /// documents. On by default; falls back to one layer when there is no clear subject.
+    static let splitLayersKey = "splitLayersForIconComposer"
+    private var composerWatcher: IconComposerWatcher?
+    private var composerRefreshTask: Task<Void, Never>?
+    private var pendingComposerNames: Set<String> = []
+
+    let rootURL: URL
+    let collectionURL: URL
+    let outputURL: URL
+    let doneURL: URL
+    let inputURL: URL
+    let exportURL: URL
+    let metadataURL: URL
+    /// Where `.icon` documents live, one per icon that has been handed to
+    /// Icon Composer.
+    let composerURL: URL
+    /// The uncropped picture each icon is cropped from.
+    let originalsURL: URL
+    /// Copies of the metadata taken before it is overwritten.
+    let backups: MetadataBackups
+    /// Rename logs, one per bulk naming run.
+    let renameLogURL: URL
+    /// Settings key: icon names the library naming run never replaces, even
+    /// when they look machine-made (an icon kept under its file name on
+    /// purpose). Empty unless set with `defaults write`.
+    static let keptNamesKey = "namesKeptByLibraryRun"
+
+    init() {
+        UserDefaults.standard.register(defaults: [Self.aiNamingKey: true])
+        namesNewIconsWithAI = UserDefaults.standard.bool(forKey: Self.aiNamingKey)
+
+        rootURL = LibraryLocation.resolve()
+        LibraryLocation.prepare(rootURL)
+        collectionURL = rootURL.appendingPathComponent("collection", isDirectory: true)
+        outputURL = rootURL.appendingPathComponent("output", isDirectory: true)
+        doneURL = rootURL.appendingPathComponent("done", isDirectory: true)
+        inputURL = rootURL.appendingPathComponent("input", isDirectory: true)
+        exportURL = rootURL.appendingPathComponent("export", isDirectory: true)
+        metadataURL = rootURL.appendingPathComponent("icons.meta.json")
+        composerURL = rootURL.appendingPathComponent("icon-composer", isDirectory: true)
+        originalsURL = rootURL.appendingPathComponent("originals", isDirectory: true)
+        backups = MetadataBackups(rootURL: rootURL, metadataURL: metadataURL)
+        renameLogURL = rootURL
+            .appendingPathComponent("backups", isDirectory: true)
+            .appendingPathComponent("renames", isDirectory: true)
+    }
+
+    var selectedItem: IconItem? {
+        guard let selectedID else { return nil }
+        return items.first { $0.id == selectedID }
+    }
+
+    /// The selected icons the grid shows. One hidden by a search or colour
+    /// filter stays selected but is never acted on.
+    var selectedItems: [IconItem] {
+        visibleItems.filter { selectedIDs.contains($0.id) }
+    }
+
+
+    var visibleItems: [IconItem] {
+        let base: [IconItem] = switch selection {
+        case .all:
+            items
+        case .active:
+            items.filter { !$0.isUsed }
+        case .used:
+            items.filter(\.isUsed)
+        case .collection(let id):
+            collectionItems(id)
+        }
+
+        let tokens = searchText
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        let texts: [String: String]
+        if tokens.isEmpty {
+            texts = [:]
+        } else if let cached = searchTexts {
+            texts = cached
+        } else {
+            texts = Dictionary(items.map { ($0.id, searchableText(for: $0)) }, uniquingKeysWith: { first, _ in first })
+            searchTexts = texts
+        }
+        let matched = tokens.isEmpty ? base : base.filter { item in
+            let haystack = texts[item.id] ?? ""
+            return tokens.allSatisfy { haystack.contains($0) }
+        }
+
+        guard let colorQuery else { return matched }
+        // Scored against each icon's colour profile. The slider is a loose
+        // search, so its results come closest first; an exact swatch search
+        // keeps the library's own order.
+        let scored = matched.compactMap { item -> (IconItem, Double)? in
+            let score = ColorIndex.score(colorProfiles[item.id] ?? [], for: colorQuery)
+            return score > 0 ? (item, score) : nil
+        }
+        if case .free = colorQuery {
+            return scored.sorted { $0.1 > $1.1 }.map(\.0)
+        }
+        return scored.map(\.0)
+    }
+
+    /// Everything an icon can be found by: its name, the names it used to
+    /// have, what Apple Intelligence sees in it, and the file it came from.
+    private func searchableText(for item: IconItem) -> String {
+        ([item.id, item.displayName, item.sourceFile ?? "", metadata.descriptions[item.id] ?? ""]
+            + (metadata.aliases[item.id] ?? []))
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    func reload() async {
+        // A rename has already moved the selection to the new id, which the
+        // items from before this reload do not have yet; its old name tells
+        // whether the Name field holds her typing or just the name.
+        let previousName = selectedItem?.displayName ?? renamedSelectionName
+        renamedSelectionName = nil
+        do {
+            if metadataSyncDate == nil || metadataFileDate() != metadataSyncDate {
+                metadata = try loadMetadata()
+            }
+            items = try loadItems(metadata: metadata)
+            if let restored = restoredSelection {
+                restoredSelection = nil
+                if case .collection(let id) = restored, !metadata.collections.contains(where: { $0.id == id }) {
+                    // The collection is gone; stay on Active.
+                } else if restored != selection {
+                    selection = restored
+                }
+            }
+            let visible = visibleItems
+            let visibleIDs = Set(visible.map(\.id))
+            selectedIDs.formIntersection(visibleIDs)
+            let previousSelectedID = selectedID
+            if selectedID == nil || !visibleIDs.contains(selectedID ?? "") {
+                // Only an icon the grid shows; the inspector never shows a hidden one.
+                selectedID = visible.first?.id
+            }
+            if let selectedID {
+                selectedIDs.insert(selectedID)
+            }
+            syncCropDraft(resetCrop: previousSelectedID != selectedID, previousName: previousName)
+            statusText = ""
+            refreshColorIndex()
+        } catch {
+            statusText = error.localizedDescription
+            items = []
+            selectedID = nil
+            selectedIDs = []
+            cropDraftName = ""
+            cropSettings = .default
+        }
+    }
+
+    func select(_ item: IconItem, modifiers: NSEvent.ModifierFlags = []) {
+        if modifiers.contains(.shift),
+           let selectedID,
+           let anchorIndex = visibleItems.firstIndex(where: { $0.id == selectedID }),
+           let itemIndex = visibleItems.firstIndex(where: { $0.id == item.id }) {
+            let bounds = min(anchorIndex, itemIndex)...max(anchorIndex, itemIndex)
+            selectedIDs = Set(visibleItems[bounds].map(\.id))
+            self.selectedID = item.id
+            syncCropDraft(resetCrop: true)
+            return
+        }
+
+        if modifiers.contains(.command) {
+            if selectedIDs.contains(item.id) {
+                selectedIDs.remove(item.id)
+                selectedID = selectedIDs.contains(selectedID ?? "") ? selectedID : selectedIDs.first
+            } else {
+                selectedIDs.insert(item.id)
+                selectedID = item.id
+            }
+            syncCropDraft(resetCrop: true)
+            return
+        }
+
+        selectedID = item.id
+        selectedIDs = [item.id]
+        syncCropDraft(resetCrop: true)
+    }
+
+    func toggleUsed(_ item: IconItem) async {
+        let id = item.id
+        let previous = metadata.used[id] ?? item.isUsed
+        metadata.used[id] = !item.isUsed
+        await persistAndReload(selecting: id)
+        registerUndo { [weak self] in
+            guard let self else { return }
+            self.metadata.used[id] = previous
+            await self.persistAndReload(selecting: id)
+        }
+    }
+
+    // MARK: - Undo (one level)
+
+    func registerUndo(_ action: @escaping () async -> Void) {
+        undoAction = action
+        canUndo = true
+    }
+
+    func undo() async {
+        guard let action = undoAction else { return }
+        undoAction = nil
+        canUndo = false
+        await action()
+        statusText = "Undone"
+    }
+
+    func moveIconToTrash(_ item: IconItem) async {
+        do {
+            let generatedURLs = [
+                collectionURL.appendingPathComponent("\(item.id)_1024.png"),
+                item.outputFolderURL,
+                exportFolderURL(for: item),
+                IconComposerService().documentURL(for: item.id, in: composerURL),
+                item.originalURL
+            ].compactMap { $0 }
+
+            let id = item.id
+            let prevName = metadata.names[id]
+            let prevSource = metadata.sources[id]
+            let prevUsed = metadata.used[id]
+            let prevCrop = metadata.crops[id]
+            let prevDescription = metadata.descriptions[id]
+            let prevAliases = metadata.aliases[id]
+            let prevMemberships = collectionMemberships(of: id)
+            backups.checkpoint("before trash \(id)")
+
+            var trashedCount = 0
+            var restorePairs: [(from: URL, to: URL)] = []
+            for url in generatedURLs where FileManager.default.fileExists(atPath: url.path) {
+                var trashedURL: NSURL?
+                try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
+                if let trashed = trashedURL as URL? {
+                    restorePairs.append((from: trashed, to: url))
+                }
+                trashedCount += 1
+            }
+
+            metadata.names[id] = nil
+            metadata.sources[id] = nil
+            metadata.used[id] = nil
+            metadata.crops[id] = nil
+            metadata.descriptions[id] = nil
+            metadata.aliases[id] = nil
+            removeFromAllCollections(id)
+
+            try saveMetadata(metadata)
+            selectedIDs.remove(id)
+            if selectedID == id {
+                selectedID = selectedIDs.first
+            }
+            await reload()
+            statusText = trashedCount == 0 ? "Icon removed from metadata" : "Moved icon to Trash"
+
+            registerUndo { [weak self] in
+                guard let self else { return }
+                // Something new may have taken the name since (an import, a
+                // rename). Then nothing is restored: the icon stays in the
+                // Trash and the new one keeps its files and metadata.
+                let fm = FileManager.default
+                guard restorePairs.allSatisfy({ fm.fileExists(atPath: $0.from.path) && !fm.fileExists(atPath: $0.to.path) }) else {
+                    self.statusText = "Can't undo: \(id) is in use again. The old icon is still in the Trash."
+                    return
+                }
+                var restored: [(from: URL, to: URL)] = []
+                for pair in restorePairs {
+                    do {
+                        try fm.moveItem(at: pair.from, to: pair.to)
+                        restored.append(pair)
+                    } catch {
+                        for done in restored.reversed() {
+                            try? fm.moveItem(at: done.to, to: done.from)
+                        }
+                        self.statusText = "Can't undo: \(error.localizedDescription)"
+                        return
+                    }
+                }
+                self.metadata.names[id] = prevName
+                self.metadata.sources[id] = prevSource
+                self.metadata.used[id] = prevUsed
+                self.metadata.crops[id] = prevCrop
+                self.metadata.descriptions[id] = prevDescription
+                self.metadata.aliases[id] = prevAliases
+                self.restoreMemberships(of: id, prevMemberships)
+                try? self.saveMetadata(self.metadata)
+                await self.reload()
+                self.selectedID = id
+                self.selectedIDs = [id]
+            }
+        } catch {
+            statusText = "Trash failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Puts the sliders back to the defaults — no zoom, centred, Apple's
+    /// icon-grid roundness. Like every crop change it is a draft until Save.
+    func resetSelectedCrop() {
+        cropSettings = .default
+    }
+
+    func saveSelectedCrop() async -> Bool {
+        guard let item = selectedItem else {
+            statusText = "Select an icon first"
+            return false
+        }
+
+        return await saveCrop(for: item, name: cropDraftName, settings: cropSettings)
+    }
+
+    func saveCrop(for item: IconItem, name: String, settings: CropSettings) async -> Bool {
+        let clean = sanitizeName(name)
+        guard !clean.isEmpty else {
+            statusText = "Name required"
+            return false
+        }
+
+        // A save is a new change, so an older one-level undo no longer fits:
+        // it could restore stale ids or files over this save.
+        undoAction = nil
+        canUndo = false
+
+        var moved = false
+        do {
+            // A new name moves the icon first — files, export, Icon Composer
+            // document and metadata — so the render below lands on the new name
+            // and nothing is left behind under the old one. The move picks a free
+            // name, so saving under an existing icon's name no longer overwrites it.
+            var id = item.id
+            if clean != item.id {
+                backups.checkpoint("before rename \(item.id)")
+                id = try moveIcon(item.id, to: clean)
+                moved = id != item.id
+                // The files are under the new name now; the metadata on disk
+                // must say so before anything else can fail.
+                if moved { try saveMetadata(metadata) }
+            }
+
+            let composer = IconComposerService()
+            let document = composer.documentURL(for: id, in: composerURL)
+            let hasDocument = composerOwnsArtwork(id)
+
+            // A new name and nothing else: the move was the whole change. No
+            // re-render, so the pixels, the date (the icon's place in the grid)
+            // and an Icon Composer icon without Icon Composer installed all
+            // stay as they were, and ⌘Z puts the old name back.
+            let storedCrop = metadata.crops[id] ?? .default
+            let cropUnchanged = settings == storedCrop || (settings.isDefault && storedCrop.isDefault)
+            if moved, cropDraftSource == nil, hasDocument || cropUnchanged {
+                await reload()
+                selectedID = id
+                selectedIDs = [id]
+                cropDraftName = id
+                registerRenameUndo([(old: item.id, new: id)])
+                statusText = id == clean ? "Renamed" : "Renamed to \(id) — \(clean) was taken"
+                return true
+            }
+
+            if hasDocument {
+                // Icon Composer owns this icon's artwork. Re-cropping it would
+                // mask an already-masked render and wipe the dark rendition, so
+                // the save renders from the document instead.
+                try composer.renderSet(
+                    from: document,
+                    name: id,
+                    outputURL: outputURL,
+                    collectionURL: collectionURL
+                )
+            } else {
+                // The crop is always rendered from the original, never from the
+                // previous result. A Start Over draft becomes the original now;
+                // an icon without one gets its current gallery image, taken
+                // before this render overwrites it.
+                let original: URL
+                if let draft = cropDraftSource {
+                    original = try installOriginal(forID: id, from: draft, link: draft.path.hasPrefix(doneURL.path))
+                } else {
+                    original = try ensureOriginal(forID: id)
+                }
+                try IconCropRenderer().renderIconSet(
+                    sourceURL: original,
+                    name: id,
+                    settings: settings,
+                    outputURL: outputURL,
+                    collectionURL: collectionURL
+                )
+            }
+
+            metadata.names[id] = id
+            // The whole crop is kept, for this icon alone, so it reopens exactly
+            // as it was saved. Nothing is stored for the defaults.
+            metadata.crops[id] = hasDocument || settings.isDefault ? nil : settings
+
+            try saveMetadata(metadata)
+            await reload()
+            selectedID = id
+            selectedIDs = [id]
+            cropDraftName = id
+            // Nothing is baked in any more: the preview now shows the original
+            // with this same crop, so the sliders stay exactly where they were.
+            cropSettings = settings
+            cropDraftSource = nil
+            statusText = id == clean ? "Saved" : "Saved as \(id) — \(clean) was taken"
+            return true
+        } catch {
+            if moved {
+                // Renamed but not rendered: show the icon under its new name.
+                await reload()
+                statusText = "Renamed, but the save failed: \(error.localizedDescription)"
+            } else {
+                statusText = error.localizedDescription
+            }
+            return false
+        }
+    }
+
+    func importImages(from urls: [URL]) async {
+        let supportedExtensions = Set(["png", "jpg", "jpeg", "webp", "heic", "tif", "tiff"])
+        let imageURLs = urls.filter { supportedExtensions.contains($0.pathExtension.lowercased()) }
+
+        guard !imageURLs.isEmpty else {
+            statusText = "Drop PNG, JPG, WebP, HEIC, or TIFF"
+            return
+        }
+
+        statusText = "Importing \(imageURLs.count)..."
+        // New icons can take names an older undo would restore into.
+        undoAction = nil
+        canUndo = false
+        var importedIDs: [String] = []
+        var failedFiles: [String] = []
+        let service = RenameSuggestionService()
+        let useAI = namesNewIconsWithAI && RenameSuggestionService.availability.isReady
+
+        for (index, sourceURL) in imageURLs.enumerated() {
+            var copiedURL: URL?
+            do {
+                let doneURL = try copySourceToDone(sourceURL, preferredName: sourceURL.lastPathComponent)
+                copiedURL = doneURL
+
+                // Name the icon from the artwork itself. When Apple Intelligence
+                // is off or declines, fall back to cleaning up the file name.
+                var suggested: String?
+                if useAI {
+                    statusText = imageURLs.count == 1
+                        ? "Naming with Apple Intelligence..."
+                        : "Naming \(index + 1) of \(imageURLs.count)..."
+                    suggested = await service.suggestedName(forImageAt: doneURL)
+                }
+                let base = suggested ?? service.suggestedName(forFileName: sourceURL.lastPathComponent)
+                let name = uniqueName(base: base)
+
+                try IconCropRenderer().renderIconSet(
+                    sourceURL: doneURL,
+                    name: name,
+                    settings: .default,
+                    outputURL: outputURL,
+                    collectionURL: collectionURL
+                )
+
+                metadata.names[name] = name
+                metadata.sources[name] = doneURL.lastPathComponent
+                // The imported file is the original — a hard link, no extra disk.
+                _ = try? installOriginal(forID: name, from: doneURL, link: true)
+                importedIDs.append(name)
+            } catch {
+                // The copy in done/ is ours and nothing points at it.
+                if let copiedURL { try? FileManager.default.removeItem(at: copiedURL) }
+                failedFiles.append(sourceURL.lastPathComponent)
+            }
+        }
+
+        do {
+            try saveMetadata(metadata)
+            await reload()
+            selectedID = importedIDs.first ?? selectedID
+            if let selectedID {
+                selectedIDs = [selectedID]
+            }
+            syncCropDraft(resetCrop: true)
+            let imported = importedIDs.count == 1 ? "Imported 1 icon" : "Imported \(importedIDs.count) icons"
+            if failedFiles.isEmpty {
+                statusText = imported
+            } else {
+                let names = failedFiles.prefix(3).joined(separator: ", ") + (failedFiles.count > 3 ? "…" : "")
+                statusText = "\(imported). Could not import \(failedFiles.count): \(names)"
+            }
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    // MARK: - Icon Composer
+
+    /// Hands the selected icon to Icon Composer, creating its `.icon` document
+    /// the first time. From then on, saving there re-renders it here.
+    func openInIconComposer(_ item: IconItem) async {
+        if let reason = IconComposerService.unavailableReason {
+            statusText = reason
+            return
+        }
+
+        let service = IconComposerService()
+        do {
+            try FileManager.default.createDirectory(at: composerURL, withIntermediateDirectories: true)
+            let isNew = !service.hasDocument(for: item.id, in: composerURL)
+            let splitLayers = UserDefaults.standard.object(forKey: Self.splitLayersKey) as? Bool ?? true
+            if isNew, splitLayers {
+                statusText = "Looking for the subject..."
+            }
+            let document: URL
+            let layout: IconComposerService.Layout
+            if isNew {
+                // Icon Composer masks the icon itself, so it gets the artwork
+                // with this icon's crop but square corners, not the masked
+                // gallery image.
+                let artwork = try IconCropRenderer().renderUnmasked(
+                    sourceURL: item.originalURL ?? item.imageURL,
+                    settings: metadata.crops[item.id] ?? .default
+                )
+                defer { try? FileManager.default.removeItem(at: artwork) }
+                (document, layout) = try service.makeDocument(for: item.id, artwork: artwork, in: composerURL, split: splitLayers)
+                // Creating the package is not a save in Icon Composer: dated
+                // older than the renders, the watcher leaves the icon alone
+                // until a real save.
+                service.markAsRendered(name: item.id, documentsURL: composerURL, outputURL: outputURL)
+            } else {
+                (document, layout) = (service.documentURL(for: item.id, in: composerURL), .single)
+            }
+            service.open(document)
+            if !isNew {
+                statusText = "Opened \(item.displayName) in Icon Composer"
+            } else if layout == .split {
+                statusText = "Opened in Icon Composer as subject + plate — dark mode gets its own plate"
+            } else {
+                statusText = "Opened in Icon Composer as one layer — no clear subject to lift"
+            }
+            if isNew {
+                await reload()
+            }
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    /// True once the icon's `.icon` document has been saved in Icon Composer
+    /// and rendered back: from then on the document, not the crop, is the
+    /// artwork. A document only handed over, never saved, does not count.
+    func composerOwnsArtwork(_ id: String) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: IconComposerService().documentURL(for: id, in: composerURL).path)
+            && fm.fileExists(atPath: outputURL.appendingPathComponent(id, isDirectory: true)
+                .appendingPathComponent("\(id)_1024_dark.png").path)
+    }
+
+    /// Starts listening for saves in `icon-composer/`.
+    func startWatchingIconComposer() {
+        guard composerWatcher == nil, IconComposerService.isAvailable else { return }
+        let watcher = IconComposerWatcher(rootURL: composerURL) { [weak self] names in
+            Task { @MainActor [weak self] in
+                self?.scheduleComposerRefresh(for: names)
+            }
+        }
+        watcher.start()
+        composerWatcher = watcher
+    }
+
+    /// Icon Composer writes a package in several steps, so a save arrives as a
+    /// burst of events. Coalesce them and render once things have settled.
+    /// Names gather here across a burst, so a second document saved within the
+    /// wait does not push the first one out.
+    private func scheduleComposerRefresh(for names: Set<String>) {
+        pendingComposerNames.formUnion(names)
+        composerRefreshTask?.cancel()
+        composerRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self else { return }
+            let names = self.pendingComposerNames
+            self.pendingComposerNames.removeAll()
+            await self.renderComposerDocuments(named: names)
+        }
+    }
+
+    /// Re-renders the light and dark appearances of the named documents.
+    func renderComposerDocuments(named names: Set<String>) async {
+        let service = IconComposerService()
+        // A rename moves the document, which FSEvents reports like a save.
+        // Only re-render when the document is newer than its renders; a pure
+        // move keeps both dates, so nothing is redrawn and the icon keeps its
+        // place in the grid.
+        let live = names.filter {
+            service.hasDocument(for: $0, in: composerURL)
+                && service.documentIsNewerThanRenders(name: $0, documentsURL: composerURL, outputURL: outputURL)
+        }
+        guard !live.isEmpty else {
+            // A deleted document, or one that only moved. Reload so a deleted
+            // one stops claiming a dark rendition it can no longer produce.
+            await reload()
+            return
+        }
+
+        isRenderingComposer = true
+        defer { isRenderingComposer = false }
+
+        var rendered = 0
+        var failure: String?
+
+        for name in live.sorted() {
+            statusText = "Rendering \(name)..."
+            do {
+                try service.renderSet(
+                    from: service.documentURL(for: name, in: composerURL),
+                    name: name,
+                    outputURL: outputURL,
+                    collectionURL: collectionURL
+                )
+                rendered += 1
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+
+        await reload()
+
+        if let failure {
+            statusText = failure
+        } else {
+            statusText = rendered == 1 ? "Updated from Icon Composer" : "Updated \(rendered) icons from Icon Composer"
+        }
+    }
+
+    func exportSelected() async {
+        guard let item = selectedItem else {
+            statusText = "Select an icon first"
+            return
+        }
+        await export(item)
+    }
+
+    func export(_ item: IconItem) async {
+        // Already exported and unchanged since — don't re-export, just hand back the path.
+        if hasCurrentExport(item) {
+            copyExportPath(item)
+            return
+        }
+        do {
+            let exported = try IconExporter().export(
+                iconName: item.id,
+                sourceFolderURL: item.outputFolderURL,
+                to: exportURL,
+                composerDocument: item.composerDocumentURL
+            )
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(exported.path, forType: .string)
+            statusText = "Exported \(item.displayName) — path copied"
+        } catch {
+            statusText = "Export failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// True when a finished export exists for the icon and is at least as new
+    /// as its rendered source — i.e. nothing has changed (re-crop/rename)
+    /// since. An Icon Composer icon's export must also carry today's Mono tint.
+    func hasCurrentExport(_ item: IconItem) -> Bool {
+        let exportRoot = exportURL.appendingPathComponent(item.id, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: exportRoot.appendingPathComponent("AppIcon.icns").path) else { return false }
+        if item.hasComposerDocument {
+            // Made before the icon went through Icon Composer, it lacks the
+            // dark set.
+            if !FileManager.default.fileExists(atPath: exportRoot.appendingPathComponent("AppIcon-Dark.icns").path) {
+                return false
+            }
+            if IconExporter.tintTag(in: exportRoot) != MonoTint.resolve().tag {
+                return false
+            }
+        }
+        // Dated by the .icns, the last thing an export writes. The folder's own
+        // date moves when Finder writes a .DS_Store or a rename touches it.
+        let source = collectionURL.appendingPathComponent("\(item.id)_1024.png")
+        let exportDate = modificationDate(of: exportRoot.appendingPathComponent("AppIcon.icns"))
+        let sourceDate = modificationDate(of: source)
+        return exportDate >= sourceDate
+    }
+
+    func exportFolderURL(for item: IconItem) -> URL {
+        exportURL.appendingPathComponent(item.id, isDirectory: true)
+    }
+
+    func copyExportPath(_ item: IconItem) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(exportFolderURL(for: item).path, forType: .string)
+        statusText = "Copied export path"
+    }
+
+    private func modificationDate(of url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+    }
+
+    func reveal(_ item: IconItem) {
+        reveal(item.outputFolderURL)
+    }
+
+    func copyPath(_ item: IconItem) {
+        copyPath(item.outputFolderURL)
+    }
+
+    func reveal(_ url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([url.deletingLastPathComponent()])
+        }
+    }
+
+    func copyPath(_ url: URL) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.path, forType: .string)
+        statusText = "Copied path"
+    }
+
+    func uniqueName(base rawBase: String) -> String {
+        let cleaned = sanitizeName(rawBase)
+        let base = cleaned.isEmpty ? "Icon" : cleaned
+        var candidate = base
+        var index = 2
+
+        while isNameTaken(candidate) {
+            candidate = "\(base) \(index)"
+            index += 1
+        }
+
+        return candidate
+    }
+
+    /// A name is taken if any of the icon's homes already holds it. Compared
+    /// case-insensitively, because the disk is.
+    func isNameTaken(_ name: String) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: collectionURL.appendingPathComponent("\(name)_1024.png").path)
+            || fm.fileExists(atPath: outputURL.appendingPathComponent(name, isDirectory: true).path)
+            || fm.fileExists(atPath: exportURL.appendingPathComponent(name, isDirectory: true).path)
+            || fm.fileExists(atPath: composerURL.appendingPathComponent("\(name).icon", isDirectory: true).path)
+            || originalURL(forID: name) != nil
+    }
+
+    private func copySourceToDone(_ sourceURL: URL, preferredName: String) throws -> URL {
+        try FileManager.default.createDirectory(at: doneURL, withIntermediateDirectories: true)
+        let cleanName = sanitizeName((preferredName as NSString).deletingPathExtension)
+        let ext = sourceURL.pathExtension
+        let base = cleanName.isEmpty ? "Icon" : cleanName
+        var candidate = doneURL.appendingPathComponent("\(base).\(ext)")
+        var index = 2
+
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = doneURL.appendingPathComponent("\(base)-\(index).\(ext)")
+            index += 1
+        }
+
+        if sourceURL.path != candidate.path {
+            try FileManager.default.copyItem(at: sourceURL, to: candidate)
+        }
+
+        return candidate
+    }
+
+    private func persistAndReload(selecting id: String) async {
+        do {
+            try saveMetadata(metadata)
+            await reload()
+            // Marking an icon Used in Active takes it off the grid; then the
+            // selection moves on as reload() chose, like any hidden icon.
+            guard visibleItems.contains(where: { $0.id == id }) else { return }
+            selectedID = id
+            selectedIDs = [id]
+            syncCropDraft(resetCrop: true)
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    private func syncCropDraft(resetCrop: Bool, previousName: String? = nil) {
+        // A reload that keeps the same icon selected leaves a name she is
+        // typing alone; only a different icon gets a fresh Name field.
+        if resetCrop || previousName == nil || cropDraftName == previousName {
+            cropDraftName = selectedItem?.displayName ?? ""
+        }
+        if resetCrop {
+            // The icon's own crop, relative to its original — or the defaults.
+            cropSettings = selectedID.flatMap { metadata.crops[$0] } ?? .default
+            cropDraftSource = nil
+        }
+    }
+
+    private func metadataFileDate() -> Date? {
+        (try? metadataURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    private func loadMetadata() throws -> IconMetadata {
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else {
+            metadataUnreadable = false
+            return .empty
+        }
+        // Until the file has been read and decoded, the metadata in memory is
+        // not the library's: saving it would replace the names, crops and
+        // collections on disk with nothing. The sync date is taken only after
+        // a good read, so a failed one is retried on the next reload.
+        metadataUnreadable = true
+        let date = metadataFileDate()
+        let data = try Data(contentsOf: metadataURL)
+        let decoded = try JSONDecoder().decode(IconMetadata.self, from: data)
+        metadataSyncDate = date
+        metadataUnreadable = false
+        return decoded
+    }
+
+    func sourceURL(for item: IconItem) throws -> URL {
+        try sourceURL(forID: item.id, sourceFile: item.sourceFile)
+    }
+
+    /// The image a save renders from. Save must use the same image the preview
+    /// displays; originals can have different padding/canvas.
+    func sourceURL(forID id: String, sourceFile: String?) throws -> URL {
+        let candidates: [URL] = [
+            Optional(collectionURL.appendingPathComponent("\(id)_1024.png")),
+            sourceFile.map { doneURL.appendingPathComponent($0) },
+            sourceFile.map { inputURL.appendingPathComponent($0) }
+        ].compactMap { $0 }
+
+        for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+
+        throw IconCropRenderer.RenderError.unreadableImage
+    }
+
+    func saveMetadata(_ metadata: IconMetadata) throws {
+        guard !metadataUnreadable else { throw MetadataError.unreadable }
+        backups.snapshot()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(metadata).write(to: metadataURL, options: .atomic)
+        metadataSyncDate = metadataFileDate()
+    }
+
+    private func loadItems(metadata: IconMetadata) throws -> [IconItem] {
+        guard FileManager.default.fileExists(atPath: collectionURL.path) else {
+            return []
+        }
+
+        // One listing instead of a stat per icon — the library runs to hundreds.
+        let originals = loadOriginals()
+        let composerDocuments = Set(
+            ((try? FileManager.default.contentsOfDirectory(atPath: composerURL.path)) ?? [])
+                .filter { $0.hasSuffix(".icon") }
+                .map { String($0.dropLast(".icon".count)) }
+        )
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: collectionURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        return files
+            .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasSuffix("_1024.png") }
+            .map { url in
+                let id = String(url.deletingPathExtension().lastPathComponent.dropLast("_1024".count))
+                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                let outputFolder = outputURL.appendingPathComponent(id, isDirectory: true)
+
+                // Only Icon Composer icons have a dark rendition; a cropped PNG
+                // looks the same in both appearances. A document handed to Icon
+                // Composer but never saved there has none yet, and the icon
+                // stays an ordinary cropped one until that first save.
+                var darkURL: URL?
+                var documentURL: URL?
+                if composerDocuments.contains(id) {
+                    let candidate = outputFolder.appendingPathComponent("\(id)_1024_dark.png")
+                    if FileManager.default.fileExists(atPath: candidate.path) {
+                        darkURL = candidate
+                        documentURL = composerURL.appendingPathComponent("\(id).icon", isDirectory: true)
+                    }
+                }
+
+                return IconItem(
+                    id: id,
+                    displayName: metadata.names[id] ?? id,
+                    fileName: url.lastPathComponent,
+                    imageURL: url,
+                    imageRevision: imageRevision(for: url),
+                    outputFolderURL: outputFolder,
+                    sourceFile: metadata.sources[id],
+                    isUsed: metadata.used[id] ?? false,
+                    modifiedAt: values?.contentModificationDate ?? .distantPast,
+                    darkImageURL: darkURL,
+                    composerDocumentURL: documentURL,
+                    originalURL: originals[id.lowercased()]
+                )
+            }
+            .sorted { left, right in
+                // Active icons before used ones, then newest first so freshly
+                // imported or re-saved icons land at the top of the grid.
+                if left.isUsed != right.isUsed { return !left.isUsed }
+                if left.modifiedAt != right.modifiedAt { return left.modifiedAt > right.modifiedAt }
+                return left.displayName.localizedStandardCompare(right.displayName) == .orderedAscending
+            }
+    }
+
+    func sanitizeName(_ value: String) -> String {
+        let invalid = CharacterSet(charactersIn: #"<>:"/\|?*"#).union(.controlCharacters)
+        return value
+            .components(separatedBy: invalid)
+            .joined(separator: "")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            // A leading dot hides the files, and the icon would vanish.
+            .replacingOccurrences(of: #"^[.\s]+"#, with: "", options: .regularExpression)
+    }
+
+    private func imageRevision(for url: URL) -> String {
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let modified = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
+        let size = values?.fileSize ?? 0
+        return "\(modified)-\(size)"
+    }
+}

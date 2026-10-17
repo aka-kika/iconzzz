@@ -1,0 +1,194 @@
+import Foundation
+import FoundationModels
+
+/// Names an icon from what it actually looks like, using the on-device Apple
+/// Intelligence model. Falls back to cleaning up the file name when Apple
+/// Intelligence is off, unavailable, or the model declines to answer.
+///
+/// Everything here runs on-device: no image ever leaves the Mac.
+struct RenameSuggestionService {
+
+    // MARK: - Availability
+
+    enum Availability: Equatable {
+        case ready
+        /// Apple Intelligence is present but cannot be used right now.
+        case unavailable(String)
+        /// This Mac or this OS has no vision-capable on-device model.
+        case unsupported
+
+        var isReady: Bool { self == .ready }
+
+        /// A short line for the UI. `nil` when everything is fine.
+        var explanation: String? {
+            switch self {
+            case .ready: nil
+            case .unavailable(let reason): reason
+            case .unsupported: "This Mac has no on-device image model."
+            }
+        }
+    }
+
+    static var availability: Availability {
+        guard #available(macOS 27.0, *) else { return .unsupported }
+        let model = SystemLanguageModel.default
+        switch model.availability {
+        case .available:
+            guard model.capabilities.contains(.vision) else { return .unsupported }
+            return .ready
+        case .unavailable(.appleIntelligenceNotEnabled):
+            return .unavailable("Turn Apple Intelligence on in System Settings.")
+        case .unavailable(.modelNotReady):
+            return .unavailable("Apple Intelligence is still downloading its model.")
+        case .unavailable(.deviceNotEligible):
+            return .unsupported
+        case .unavailable:
+            return .unavailable("Apple Intelligence is unavailable right now.")
+        }
+    }
+
+    // MARK: - Naming
+
+    /// Looks at the image and returns a short descriptive name, or `nil` when
+    /// the on-device model could not produce one. Callers fall back to
+    /// `suggestedName(forFileName:)`.
+    func suggestedName(forImageAt url: URL) async -> String? {
+        guard #available(macOS 27.0, *), Self.availability.isReady else { return nil }
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+
+        // A fresh session per icon: no transcript carried between images, so one
+        // icon's description can never colour the next one's.
+        let session = LanguageModelSession(instructions: Self.instructions)
+
+        do {
+            let response = try await session.respond(
+                generating: IconNaming.self,
+                options: GenerationOptions(temperature: 0.2)
+            ) {
+                "Name this app icon."
+                Attachment(imageURL: url)
+            }
+            return Self.tidy(response.content.name)
+        } catch {
+            return nil
+        }
+    }
+
+    @available(macOS 27.0, *)
+    private static let instructions = """
+    You name app icon artwork for a designer's searchable library.
+    Describe only what is actually visible in the image.
+    Never invent brand names, never repeat a word, never use the words Icon or App.
+    """
+
+    /// Trims the model's answer down to a clean file-safe name.
+    private static func tidy(_ raw: String) -> String? {
+        let words = raw
+            .replacingOccurrences(of: #"[^A-Za-z0-9 ]"#, with: " ", options: .regularExpression)
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+
+        // Drop the filler the model sometimes leads with.
+        let filler: Set<String> = ["icon", "app", "the", "a", "an", "image", "logo"]
+        var seen: Set<String> = []
+        let kept = words
+            .filter { !filler.contains($0.lowercased()) }
+            .filter { seen.insert($0.lowercased()).inserted }
+            .prefix(4)
+            .map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() }
+
+        let name = kept.joined(separator: " ")
+        return name.isEmpty ? nil : name
+    }
+
+    // MARK: - Which names are worth keeping
+
+    /// True when a name carries nothing a person chose: camera-roll and
+    /// generator exports ("Img 1044", "ChatGPT Image May 12, 2026 …"),
+    /// Midjourney job names ("019 mj app vector var3 4d71db"), size-stamped
+    /// exports ("macos icon glass v3 1024x1024 v08").
+    ///
+    /// Anything that survives stripping those patterns is treated as chosen —
+    /// "Vera Option 1", "appAudit Minimal Option 5", "mac os icon . github icon
+    /// sitting on a shelf" all name the project an icon was made for, and an
+    /// AI description of the artwork would throw that away.
+    static func isMachineGenerated(_ name: String) -> Bool {
+        let lowered = name.lowercased().trimmingCharacters(in: .whitespaces)
+
+        // Export sources that never carry a chosen name, whatever follows.
+        if lowered.range(of: #"^u\d{6,}"#, options: .regularExpression) != nil { return true }   // Midjourney user id
+        if lowered.range(of: #"^\d{2,3} mj\b"#, options: .regularExpression) != nil { return true }
+
+        let tokens = lowered
+            .components(separatedBy: CharacterSet(charactersIn: " _-.,()@—"))
+            .filter { !$0.isEmpty }
+
+        let meaningful = tokens.filter { token in
+            if noiseWords.contains(token) { return false }
+            if token.range(of: #"^\d+(x\d+)?$"#, options: .regularExpression) != nil { return false } // 12, 1024x1024
+            if token.range(of: #"^[0-9a-f]{6,}$"#, options: .regularExpression) != nil { return false } // hashes
+            if token.rangeOfCharacter(from: .decimalDigits) != nil { return false }                   // v02, glass2, job ids
+            return token.count >= 3
+        }
+        return meaningful.isEmpty
+    }
+
+    /// Words that appear in generated names without saying anything about the
+    /// icon: export prefixes, platform words, prompt filler, style tags, dates.
+    private static let noiseWords: Set<String> = [
+        "img", "image", "images", "chatgpt", "gemini", "generated", "midjourney", "mj", "httpss", "run",
+        "matrix", "media", "asset", "assets", "screenshot", "untitled", "download", "copy", "test",
+        "icon", "icons", "app", "apps", "appicon", "mac", "macos", "os", "ios", "ipad", "iphone",
+        "dark", "light", "default", "tinted", "clear", "var", "version", "final", "new", "re",
+        "redesign", "design", "option", "alt", "draft", "luxury", "vector", "glass", "minimal",
+        "minimalist", "flat", "gradient", "transparent", "cutout", "refined", "layered", "simple",
+        "modern", "style", "styled", "shiny", "glossy", "the", "of", "for", "with", "this", "is",
+        "on", "in", "to", "and", "following", "hig", "at", "by", "jan", "feb", "mar", "apr", "may",
+        "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "am", "pm", "background", "removed",
+        "framed", "make", "variation", "variations", "more", "high", "end", "texture", "name",
+        "followin", "guidline", "guideline", "profile"
+    ]
+
+    // MARK: - Fallback
+
+    func suggestedName(forFileName fileName: String) -> String {
+        let cleaned = cleanName(from: fileName)
+        return cleaned.isEmpty ? "Icon" : cleaned
+    }
+
+    private func cleanName(from value: String) -> String {
+        let base = (value as NSString).deletingPathExtension
+        let withoutUUIDs = base.replacingOccurrences(
+            of: #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
+            with: " ",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        let cleaned = withoutUUIDs
+            .replacingOccurrences(of: #"https?s?\.mj\.run[A-Za-z0-9-]*"#, with: " ", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"[_-]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(icon|mac|os|app|name|sref|chaos|seed)\b"#, with: " ", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return cleaned
+            .split(separator: " ")
+            .prefix(5)
+            .map { word in
+                word.prefix(1).uppercased() + word.dropFirst().lowercased()
+            }
+            .joined(separator: " ")
+    }
+}
+
+@available(macOS 27.0, *)
+@Generable
+private struct IconNaming {
+    @Guide(description: """
+    A two to four word Title Case name for this icon. Lead with the dominant \
+    colour or material, then the main shape or subject. Examples: \
+    'Blue Nested Squares', 'Amber Sunrise Arch', 'Charcoal Glass Diamond'. \
+    No punctuation, no brand names, no file names, no word 'Icon'.
+    """)
+    var name: String
+}
