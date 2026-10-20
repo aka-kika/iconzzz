@@ -77,18 +77,26 @@ final class IconComposerWatcher {
         self.stream = nil
     }
 
+    /// The document a changed path belongs to: the last ".icon" folder in it.
+    static func documentName(in path: String) -> String? {
+        path.split(separator: "/")
+            .last { $0.hasSuffix(".icon") }
+            .map { String($0.dropLast(".icon".count)) }
+    }
+
     private func report(paths: [String]) {
         var names: Set<String> = []
 
         // FSEvents reports fully resolved paths (/private/tmp/…) while the
         // library root may be the shortened form (/tmp/…), so matching on a
-        // prefix is unreliable. The stream only ever watches icon-composer, so
-        // taking the first ".icon" component is both simpler and exact.
+        // prefix is unreliable. The stream only ever watches icon-composer, and
+        // documents are never nested, so the last ".icon" component is the
+        // document: a parent folder of the library may end in ".icon" too.
         for path in paths {
-            guard let component = path
-                .split(separator: "/")
-                .first(where: { $0.hasSuffix(".icon") }) else { continue }
-            names.insert(String(component.dropLast(".icon".count)))
+            // Finder's .DS_Store and other hidden files are not a save.
+            if (path as NSString).lastPathComponent.hasPrefix(".") { continue }
+            guard let component = Self.documentName(in: path) else { continue }
+            names.insert(component)
         }
 
         guard !names.isEmpty else { return }

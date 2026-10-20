@@ -14,6 +14,12 @@ let package = Package(
         .executableTarget(
             name: "GodIconNative",
             path: "Sources/GodIconNative"
+        ),
+        // Every test builds its own throwaway library in a temporary folder.
+        .testTarget(
+            name: "GodIconNativeTests",
+            dependencies: ["GodIconNative"],
+            path: "Tests/GodIconNativeTests"
         )
     ]
 )

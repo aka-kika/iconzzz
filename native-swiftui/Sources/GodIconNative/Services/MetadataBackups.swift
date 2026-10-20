@@ -34,11 +34,57 @@ struct MetadataBackups {
     }
 
     /// Before something worth being able to walk back from. Never skipped.
+    /// Throws when the copy could not be made, so the action stops instead
+    /// of going ahead without its safety copy. Nil when there is no file yet.
     @discardableResult
-    func checkpoint(_ label: String) -> URL? {
-        let url = copy(label: label)
+    func checkpoint(_ label: String) throws -> URL? {
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return nil }
+        guard let url = copy(label: label) else { throw BackupError.copyFailed(directory.path) }
         prune(checkpoints: true, keep: Self.checkpointLimit)
         return url
+    }
+
+    enum BackupError: LocalizedError {
+        case copyFailed(String)
+        var errorDescription: String? {
+            switch self {
+            case .copyFailed(let path):
+                "No safety copy of icons.meta.json could be made in \(path), so nothing was changed."
+            }
+        }
+    }
+
+    // MARK: - Restoring
+
+    /// The newest copy, of either kind, that still reads as library metadata.
+    func newestReadable() -> (url: URL, date: Date)? {
+        let all = (files(checkpoints: false) + files(checkpoints: true))
+            .compactMap { url in modificationDate(of: url).map { (url: url, date: $0) } }
+            .sorted { $0.date > $1.date }
+        return all.first { entry in
+            (try? JSONDecoder().decode(IconMetadata.self, from: Data(contentsOf: entry.url))) != nil
+        }
+    }
+
+    /// Puts `backup` in place of icons.meta.json. A file still there (the
+    /// damaged one) is kept beside the backups as
+    /// `damaged.icons.meta.<stamp>.json`, never deleted, and is not counted
+    /// as a backup.
+    func restore(_ backup: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        var setAside: URL?
+        if fm.fileExists(atPath: metadataURL.path) {
+            let kept = directory.appendingPathComponent("damaged.icons.meta.\(Self.stampFormatter.string(from: Date())).json")
+            try fm.moveItem(at: metadataURL, to: kept)
+            setAside = kept
+        }
+        do {
+            try fm.copyItem(at: backup, to: metadataURL)
+        } catch {
+            if let setAside { try? fm.moveItem(at: setAside, to: metadataURL) }
+            throw error
+        }
     }
 
     // MARK: - Files

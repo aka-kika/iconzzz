@@ -7,7 +7,7 @@ Everything the app does, in detail. The short version is the [README](../README.
 - `collection/` - 1024px gallery PNGs.
 - `output/` - generated icon sets, one folder per icon (plus `_dark` renditions for Icon Composer icons).
 - `done/` - original imported source images.
-- `input/` - optional import drop folder.
+- `input/` - kept for older libraries, whose first imports may still point here. Nothing watches it: import by dropping images on the window or with Import Images.
 - `export/` - drop-in icon-set exports, one folder per icon.
 - `icon-composer/` - `.icon` documents for icons edited in Icon Composer.
 - `icons.meta.json` - icon names, source map, used/active state, per-icon roundness, descriptions, and former names.
@@ -46,7 +46,7 @@ The build signs with the Developer ID certificate on this Mac, so the signature 
 
 The script builds a local app bundle at `native-swiftui/dist/iconzzz.app`. The app icon is the Icon Composer document `native-swiftui/Resources/AppIcon.icon`; the build compiles it with `actool`, so the Dock gets the Liquid Glass icon in Default, Dark and Tinted.
 
-The library folder is a setting (Settings › General). On first launch iconzzz creates the folders it needs; with nothing chosen yet it uses `~/Pictures/iconzzz`. A development build finds the library it was built next to.
+The library folder is a setting (Settings › General). On first launch iconzzz creates the folders it needs; with nothing chosen yet it uses `~/Pictures/iconzzz`. A development build finds the library it was built next to. A chosen folder that is gone (a drive not connected, a folder moved) is never set up again as an empty library: iconzzz says "Library folder not found" and lets you try again or choose it.
 
 ## Naming icons with Apple Intelligence
 

@@ -21,17 +21,7 @@ final class IconLibraryStore: ObservableObject {
         didSet {
             guard selection != oldValue else { return }
             UserDefaults.standard.set(selection.storageValue, forKey: Self.sidebarKey)
-            let visible = visibleItems
-            if let selectedID, visible.contains(where: { $0.id == selectedID }) {
-                selectedIDs.formIntersection(visible.map(\.id))
-                return
-            }
-            if let first = visible.first {
-                select(first)
-            } else {
-                selectedID = nil
-                selectedIDs = []
-            }
+            keepSelectionVisible()
         }
     }
     @Published var statusText = "Loading..."
@@ -57,21 +47,32 @@ final class IconLibraryStore: ObservableObject {
     /// True while an Icon Composer save is being rendered back in.
     @Published private(set) var isRenderingComposer = false
     /// Filters the grid by name, former names, description and source file.
-    @Published var searchText = ""
+    /// An icon the search hides stops being selected, so ⌘⌫, ⌘S and Export
+    /// never act on one she cannot see.
+    @Published var searchText = "" {
+        didSet { if searchText != oldValue { keepSelectionVisible() } }
+    }
     /// The keyboard shortcut list is over the window.
     @Published var isShowingShortcuts = false
     /// Tiles per row right now, so the arrow keys can move up and down.
     var gridColumnCount = 1
     /// The colour bar's search, if any. Combines with the text search.
-    @Published var colorQuery: ColorQuery?
+    @Published var colorQuery: ColorQuery? {
+        didSet { if colorQuery != oldValue { keepSelectionVisible() } }
+    }
     /// Each icon's main colours, from `ColorIndex`. Filled in the background.
-    @Published var colorProfiles: [String: [ColorSwatch]] = [:]
+    @Published var colorProfiles: [String: [ColorSwatch]] = [:] {
+        // Read colours can hide an icon a colour search was still showing.
+        didSet { if colorQuery != nil { keepSelectionVisible() } }
+    }
     var colorIndexTask: Task<Void, Never>?
     /// Set while the whole library is being named; drives the progress bar.
     @Published var libraryNaming: LibraryNamingProgress?
     var libraryNamingTask: Task<Void, Never>?
 
-    private var undoAction: (() async -> Void)?
+    /// The one-level undo. Returns false when it could not put things back,
+    /// after saying why in the status line.
+    private var undoAction: (() async -> Bool)?
     /// The on-disk modification date of icons.meta.json as of our last read or
     /// write. reload() only re-reads the file when it differs — i.e. when
     /// something outside the app changed it — so in-memory changes that have
@@ -82,11 +83,33 @@ final class IconLibraryStore: ObservableObject {
     /// icons.meta.json exists but the last attempt to read it failed. Nothing
     /// is saved over it until a reload reads it.
     private var metadataUnreadable = false
+    /// The library folder from Settings is not there. Nothing is read from or
+    /// written to it until it is back; the window asks where it went.
+    @Published private(set) var libraryFolderMissing = false
+    /// The "Library folder not found" alert is up.
+    @Published var isShowingMissingLibrary = false
+    /// icons.meta.json is damaged or missing and a backup can stand in: the
+    /// window offers it once per launch.
+    @Published var restoreOffer: MetadataRestoreOffer?
+    /// Waiting for "Move to Trash?" to be answered.
+    @Published var trashCandidate: IconItem?
+    private var hasOfferedRestore = false
 
     enum MetadataError: LocalizedError {
         case unreadable
+        /// The file is gone but the gallery still has icons: it was moved,
+        /// evicted to the cloud, or is still being copied back.
+        case missing
+        case libraryFolderMissing(String)
         var errorDescription: String? {
-            "icons.meta.json could not be read, so nothing was saved over it. Quit and reopen iconzzz."
+            switch self {
+            case .unreadable:
+                "icons.meta.json could not be read, so nothing was saved over it. Quit and reopen iconzzz."
+            case .missing:
+                "icons.meta.json could not be found, though the library has icons. Nothing was saved, so names, crops and collections are safe. Put the file back (copies are in backups/metadata) and press ⌘R."
+            case .libraryFolderMissing(let path):
+                "Library folder not found: \(path). Connect the drive or choose the folder in Settings › General."
+            }
         }
     }
 
@@ -118,12 +141,22 @@ final class IconLibraryStore: ObservableObject {
     /// purpose). Empty unless set with `defaults write`.
     static let keptNamesKey = "namesKeptByLibraryRun"
 
-    init() {
+    /// `rootURL` is for tests: a throwaway library. With `mustExist`, a folder
+    /// that holds no library is reported missing instead of set up, as the
+    /// folder picked in Settings is.
+    init(rootURL root: URL? = nil, mustExist: Bool? = nil) {
         UserDefaults.standard.register(defaults: [Self.aiNamingKey: true])
         namesNewIconsWithAI = UserDefaults.standard.bool(forKey: Self.aiNamingKey)
 
-        rootURL = LibraryLocation.resolve()
-        LibraryLocation.prepare(rootURL)
+        let rootURL = root ?? LibraryLocation.resolve()
+        // The folder picked in Settings › General was a library. If it is not
+        // one now, the drive is unplugged or the folder moved: setting it up
+        // would open an empty library and put new imports into it.
+        let missing = (mustExist ?? LibraryLocation.isSavedLocation(rootURL)) && !LibraryLocation.isLibrary(rootURL)
+        if !missing {
+            LibraryLocation.prepare(rootURL)
+        }
+        self.rootURL = rootURL
         collectionURL = rootURL.appendingPathComponent("collection", isDirectory: true)
         outputURL = rootURL.appendingPathComponent("output", isDirectory: true)
         doneURL = rootURL.appendingPathComponent("done", isDirectory: true)
@@ -136,6 +169,8 @@ final class IconLibraryStore: ObservableObject {
         renameLogURL = rootURL
             .appendingPathComponent("backups", isDirectory: true)
             .appendingPathComponent("renames", isDirectory: true)
+        libraryFolderMissing = missing
+        isShowingMissingLibrary = missing
     }
 
     var selectedItem: IconItem? {
@@ -143,8 +178,9 @@ final class IconLibraryStore: ObservableObject {
         return items.first { $0.id == selectedID }
     }
 
-    /// The selected icons the grid shows. One hidden by a search or colour
-    /// filter stays selected but is never acted on.
+    /// The selected icons the grid shows. A search or colour filter takes
+    /// hidden ones out of the selection (`keepSelectionVisible`); this is the
+    /// second guard.
     var selectedItems: [IconItem] {
         visibleItems.filter { selectedIDs.contains($0.id) }
     }
@@ -183,15 +219,34 @@ final class IconLibraryStore: ObservableObject {
         guard let colorQuery else { return matched }
         // Scored against each icon's colour profile. The slider is a loose
         // search, so its results come closest first; an exact swatch search
-        // keeps the library's own order.
+        // keeps the library's own order. Icons whose colours are not read yet
+        // (just after launch, just imported) come last instead of vanishing.
         let scored = matched.compactMap { item -> (IconItem, Double)? in
-            let score = ColorIndex.score(colorProfiles[item.id] ?? [], for: colorQuery)
+            guard let profile = colorProfiles[item.id] else { return nil }
+            let score = ColorIndex.score(profile, for: colorQuery)
             return score > 0 ? (item, score) : nil
         }
+        let pending = matched.filter { colorProfiles[$0.id] == nil }
         if case .free = colorQuery {
-            return scored.sorted { $0.1 > $1.1 }.map(\.0)
+            return scored.sorted { $0.1 > $1.1 }.map(\.0) + pending
         }
-        return scored.map(\.0)
+        return scored.map(\.0) + pending
+    }
+
+    /// Keeps the selection on icons the grid shows: hidden ones drop out, and
+    /// when the main one is hidden the first one shown takes its place.
+    func keepSelectionVisible() {
+        let visible = visibleItems
+        if let selectedID, visible.contains(where: { $0.id == selectedID }) {
+            selectedIDs.formIntersection(visible.map(\.id))
+            return
+        }
+        if let first = visible.first {
+            select(first)
+        } else {
+            selectedID = nil
+            selectedIDs = []
+        }
     }
 
     /// Everything an icon can be found by: its name, the names it used to
@@ -210,6 +265,7 @@ final class IconLibraryStore: ObservableObject {
         let previousName = selectedItem?.displayName ?? renamedSelectionName
         renamedSelectionName = nil
         do {
+            try checkLibraryFolder()
             if metadataSyncDate == nil || metadataFileDate() != metadataSyncDate {
                 metadata = try loadMetadata()
             }
@@ -243,6 +299,35 @@ final class IconLibraryStore: ObservableObject {
             selectedIDs = []
             cropDraftName = ""
             cropSettings = .default
+            offerRestoreIfUseful()
+        }
+    }
+
+    /// Offers the newest backup when the metadata could not be read or is
+    /// gone, once per launch.
+    private func offerRestoreIfUseful() {
+        guard metadataUnreadable, !hasOfferedRestore, let newest = backups.newestReadable() else { return }
+        hasOfferedRestore = true
+        restoreOffer = MetadataRestoreOffer(
+            backup: newest.url,
+            date: newest.date,
+            fileMissing: !FileManager.default.fileExists(atPath: metadataURL.path)
+        )
+    }
+
+    /// Puts the backup in place of icons.meta.json and opens the library.
+    func restoreMetadata(from offer: MetadataRestoreOffer) async {
+        restoreOffer = nil
+        do {
+            try backups.restore(offer.backup)
+        } catch {
+            statusText = "Could not restore the backup: \(error.localizedDescription)"
+            return
+        }
+        metadataSyncDate = nil
+        await reload()
+        if !metadataUnreadable {
+            statusText = "Restored icons.meta.json from the backup of \(offer.dateText)"
         }
     }
 
@@ -279,56 +364,76 @@ final class IconLibraryStore: ObservableObject {
         let id = item.id
         let previous = metadata.used[id] ?? item.isUsed
         metadata.used[id] = !item.isUsed
-        await persistAndReload(selecting: id)
+        guard await persistAndReload(selecting: id) else {
+            metadata.used[id] = previous
+            return
+        }
         registerUndo { [weak self] in
-            guard let self else { return }
+            guard let self else { return false }
             self.metadata.used[id] = previous
-            await self.persistAndReload(selecting: id)
+            return await self.persistAndReload(selecting: id)
         }
     }
 
     // MARK: - Undo (one level)
 
-    func registerUndo(_ action: @escaping () async -> Void) {
+    func registerUndo(_ action: @escaping () async -> Bool) {
         undoAction = action
         canUndo = true
     }
 
-    func undo() async {
-        guard let action = undoAction else { return }
+    /// A change the older undo no longer fits: it could restore stale ids
+    /// or files over it.
+    func clearUndo() {
         undoAction = nil
         canUndo = false
-        await action()
-        statusText = "Undone"
+    }
+
+    func undo() async {
+        guard let action = undoAction else { return }
+        clearUndo()
+        if await action() {
+            statusText = "Undone"
+        }
     }
 
     func moveIconToTrash(_ item: IconItem) async {
+        let generatedURLs = [
+            collectionURL.appendingPathComponent("\(item.id)_1024.png"),
+            item.outputFolderURL,
+            exportFolderURL(for: item),
+            IconComposerService().documentURL(for: item.id, in: composerURL),
+            item.originalURL
+        ].compactMap { $0 }
+
+        let id = item.id
+        let prevName = metadata.names[id]
+        let prevSource = metadata.sources[id]
+        let prevUsed = metadata.used[id]
+        let prevCrop = metadata.crops[id]
+        let prevDescription = metadata.descriptions[id]
+        let prevAliases = metadata.aliases[id]
+        let prevMemberships = collectionMemberships(of: id)
         do {
-            let generatedURLs = [
-                collectionURL.appendingPathComponent("\(item.id)_1024.png"),
-                item.outputFolderURL,
-                exportFolderURL(for: item),
-                IconComposerService().documentURL(for: item.id, in: composerURL),
-                item.originalURL
-            ].compactMap { $0 }
+            try backups.checkpoint("before trash \(id)")
+        } catch {
+            statusText = "Trash stopped: \(error.localizedDescription)"
+            return
+        }
 
-            let id = item.id
-            let prevName = metadata.names[id]
-            let prevSource = metadata.sources[id]
-            let prevUsed = metadata.used[id]
-            let prevCrop = metadata.crops[id]
-            let prevDescription = metadata.descriptions[id]
-            let prevAliases = metadata.aliases[id]
-            let prevMemberships = collectionMemberships(of: id)
-            backups.checkpoint("before trash \(id)")
-
-            var trashedCount = 0
-            var restorePairs: [(from: URL, to: URL)] = []
+        var trashedCount = 0
+        var restorePairs: [(from: URL, to: URL)] = []
+        // Trashed, but the Trash did not say where to.
+        var untracked: [String] = []
+        let metadataBefore = metadata
+        do {
             for url in generatedURLs where FileManager.default.fileExists(atPath: url.path) {
                 var trashedURL: NSURL?
                 try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
                 if let trashed = trashedURL as URL? {
                     restorePairs.append((from: trashed, to: url))
+                } else {
+                    untracked.append(url.lastPathComponent)
                 }
                 trashedCount += 1
             }
@@ -342,50 +447,90 @@ final class IconLibraryStore: ObservableObject {
             removeFromAllCollections(id)
 
             try saveMetadata(metadata)
-            selectedIDs.remove(id)
-            if selectedID == id {
-                selectedID = selectedIDs.first
+        } catch {
+            // Half a trash leaves the icon gone from the grid with its
+            // other files and metadata still here, and nothing to undo.
+            // Everything already in the Trash comes back instead.
+            metadata = metadataBefore
+            let fm = FileManager.default
+            var stranded = untracked
+            for pair in restorePairs.reversed() {
+                if (try? fm.moveItem(at: pair.from, to: pair.to)) == nil {
+                    stranded.append(pair.to.lastPathComponent)
+                }
             }
             await reload()
-            statusText = trashedCount == 0 ? "Icon removed from metadata" : "Moved icon to Trash"
+            statusText = stranded.isEmpty
+                ? "Trash failed, nothing was removed: \(error.localizedDescription)"
+                : "Trash failed: \(error.localizedDescription) Still in the Trash: \(stranded.joined(separator: ", "))"
+            return
+        }
+        selectedIDs.remove(id)
+        if selectedID == id {
+            selectedID = selectedIDs.first
+        }
+        await reload()
+        statusText = trashedCount == 0 ? "Icon removed from metadata" : "Moved icon to Trash"
 
-            registerUndo { [weak self] in
-                guard let self else { return }
-                // Something new may have taken the name since (an import, a
-                // rename). Then nothing is restored: the icon stays in the
-                // Trash and the new one keeps its files and metadata.
-                let fm = FileManager.default
-                guard restorePairs.allSatisfy({ fm.fileExists(atPath: $0.from.path) && !fm.fileExists(atPath: $0.to.path) }) else {
-                    self.statusText = "Can't undo: \(id) is in use again. The old icon is still in the Trash."
-                    return
-                }
-                var restored: [(from: URL, to: URL)] = []
-                for pair in restorePairs {
-                    do {
-                        try fm.moveItem(at: pair.from, to: pair.to)
-                        restored.append(pair)
-                    } catch {
-                        for done in restored.reversed() {
-                            try? fm.moveItem(at: done.to, to: done.from)
-                        }
-                        self.statusText = "Can't undo: \(error.localizedDescription)"
-                        return
-                    }
-                }
-                self.metadata.names[id] = prevName
-                self.metadata.sources[id] = prevSource
-                self.metadata.used[id] = prevUsed
-                self.metadata.crops[id] = prevCrop
-                self.metadata.descriptions[id] = prevDescription
-                self.metadata.aliases[id] = prevAliases
-                self.restoreMemberships(of: id, prevMemberships)
-                try? self.saveMetadata(self.metadata)
-                await self.reload()
-                self.selectedID = id
-                self.selectedIDs = [id]
+        registerUndo { [weak self] in
+            guard let self else { return false }
+            // Something new may have taken the name since (an import, a
+            // rename). Then nothing is restored: the icon stays in the
+            // Trash and the new one keeps its files and metadata.
+            let fm = FileManager.default
+            guard restorePairs.allSatisfy({ fm.fileExists(atPath: $0.from.path) && !fm.fileExists(atPath: $0.to.path) }) else {
+                self.statusText = "Can't undo: \(id) is in use again. The old icon is still in the Trash."
+                return false
             }
-        } catch {
-            statusText = "Trash failed: \(error.localizedDescription)"
+            var restored: [(from: URL, to: URL)] = []
+            for pair in restorePairs {
+                do {
+                    try fm.moveItem(at: pair.from, to: pair.to)
+                    restored.append(pair)
+                } catch {
+                    for done in restored.reversed() {
+                        try? fm.moveItem(at: done.to, to: done.from)
+                    }
+                    self.statusText = "Can't undo: \(error.localizedDescription)"
+                    return false
+                }
+            }
+            self.metadata.names[id] = prevName
+            self.metadata.sources[id] = prevSource
+            self.metadata.used[id] = prevUsed
+            self.metadata.crops[id] = prevCrop
+            self.metadata.descriptions[id] = prevDescription
+            self.metadata.aliases[id] = prevAliases
+            self.restoreMemberships(of: id, prevMemberships)
+            do {
+                try self.saveMetadata(self.metadata)
+            } catch {
+                await self.reload()
+                self.statusText = "The files are back, but icons.meta.json could not be saved: \(error.localizedDescription)"
+                return false
+            }
+            await self.reload()
+            self.selectedID = id
+            self.selectedIDs = [id]
+            return true
+        }
+    }
+
+    /// Settings key: Move to Trash asks first. On until "Do not ask again".
+    static let confirmsTrashKey = "confirmsMoveToTrash"
+
+    /// The icon the "Move to Trash?" question is about, while it is up.
+    var trashConfirmationTitle: String {
+        "Move “\(trashCandidate?.displayName ?? "")” to the Trash?"
+    }
+
+    /// Every Move to Trash goes through here: it asks first unless she
+    /// turned the question off, since the one undo is easily replaced.
+    func requestTrash(_ item: IconItem) {
+        if UserDefaults.standard.object(forKey: Self.confirmsTrashKey) as? Bool ?? true {
+            trashCandidate = item
+        } else {
+            Task { await moveIconToTrash(item) }
         }
     }
 
@@ -411,11 +556,9 @@ final class IconLibraryStore: ObservableObject {
             return false
         }
 
-        // A save is a new change, so an older one-level undo no longer fits:
-        // it could restore stale ids or files over this save.
-        undoAction = nil
-        canUndo = false
-
+        // A save is a new change, so an older one-level undo no longer fits
+        // once it worked: it could restore stale ids or files over it. A save
+        // that changed nothing keeps it.
         var moved = false
         do {
             // A new name moves the icon first — files, export, Icon Composer
@@ -424,7 +567,7 @@ final class IconLibraryStore: ObservableObject {
             // name, so saving under an existing icon's name no longer overwrites it.
             var id = item.id
             if clean != item.id {
-                backups.checkpoint("before rename \(item.id)")
+                try backups.checkpoint("before rename \(item.id)")
                 id = try moveIcon(item.id, to: clean)
                 moved = id != item.id
                 // The files are under the new name now; the metadata on disk
@@ -482,6 +625,7 @@ final class IconLibraryStore: ObservableObject {
                 )
             }
 
+            clearUndo()
             metadata.names[id] = id
             // The whole crop is kept, for this icon alone, so it reopens exactly
             // as it was saved. Nothing is stored for the defaults.
@@ -501,6 +645,7 @@ final class IconLibraryStore: ObservableObject {
         } catch {
             if moved {
                 // Renamed but not rendered: show the icon under its new name.
+                clearUndo()
                 await reload()
                 statusText = "Renamed, but the save failed: \(error.localizedDescription)"
             } else {
@@ -518,11 +663,14 @@ final class IconLibraryStore: ObservableObject {
             statusText = "Drop PNG, JPG, WebP, HEIC, or TIFF"
             return
         }
+        // Files copied in now would have no metadata to land in, or would
+        // start a new library where the old one is missing.
+        if let writeBlocker {
+            statusText = writeBlocker.localizedDescription
+            return
+        }
 
         statusText = "Importing \(imageURLs.count)..."
-        // New icons can take names an older undo would restore into.
-        undoAction = nil
-        canUndo = false
         var importedIDs: [String] = []
         var failedFiles: [String] = []
         let service = RenameSuggestionService()
@@ -566,6 +714,8 @@ final class IconLibraryStore: ObservableObject {
             }
         }
 
+        // New icons can take names an older undo would restore into.
+        if !importedIDs.isEmpty { clearUndo() }
         do {
             try saveMetadata(metadata)
             await reload()
@@ -606,14 +756,26 @@ final class IconLibraryStore: ObservableObject {
             }
             let document: URL
             let layout: IconComposerService.Layout
+            // Said after the usual message when the artwork is not the crop.
+            var sourceNote = ""
             if isNew {
                 // Icon Composer masks the icon itself, so it gets the artwork
                 // with this icon's crop but square corners, not the masked
-                // gallery image.
-                let artwork = try IconCropRenderer().renderUnmasked(
-                    sourceURL: item.originalURL ?? item.imageURL,
-                    settings: metadata.crops[item.id] ?? .default
-                )
+                // gallery image. An icon from before 0.5.0 has no original:
+                // the imported file in done/ goes instead, full frame, and
+                // only when that is gone too the gallery image, corners and all.
+                let source: URL
+                let settings: CropSettings
+                if let original = item.originalURL {
+                    (source, settings) = (original, metadata.crops[item.id] ?? .default)
+                } else if let imported = importedOriginalURL(forID: item.id) {
+                    (source, settings) = (imported, .default)
+                    sourceNote = ". Started from the imported file, full frame"
+                } else {
+                    (source, settings) = (item.imageURL, .default)
+                    sourceNote = ". No uncropped original: its rounded corners may show under the glass rim"
+                }
+                let artwork = try IconCropRenderer().renderUnmasked(sourceURL: source, settings: settings)
                 defer { try? FileManager.default.removeItem(at: artwork) }
                 (document, layout) = try service.makeDocument(for: item.id, artwork: artwork, in: composerURL, split: splitLayers)
                 // Creating the package is not a save in Icon Composer: dated
@@ -627,9 +789,9 @@ final class IconLibraryStore: ObservableObject {
             if !isNew {
                 statusText = "Opened \(item.displayName) in Icon Composer"
             } else if layout == .split {
-                statusText = "Opened in Icon Composer as subject + plate — dark mode gets its own plate"
+                statusText = "Opened in Icon Composer as subject + plate — dark mode gets its own plate\(sourceNote)"
             } else {
-                statusText = "Opened in Icon Composer as one layer — no clear subject to lift"
+                statusText = "Opened in Icon Composer as one layer — no clear subject to lift\(sourceNote)"
             }
             if isNew {
                 await reload()
@@ -859,18 +1021,21 @@ final class IconLibraryStore: ObservableObject {
         return candidate
     }
 
-    private func persistAndReload(selecting id: String) async {
+    @discardableResult
+    private func persistAndReload(selecting id: String) async -> Bool {
         do {
             try saveMetadata(metadata)
             await reload()
             // Marking an icon Used in Active takes it off the grid; then the
             // selection moves on as reload() chose, like any hidden icon.
-            guard visibleItems.contains(where: { $0.id == id }) else { return }
+            guard visibleItems.contains(where: { $0.id == id }) else { return true }
             selectedID = id
             selectedIDs = [id]
             syncCropDraft(resetCrop: true)
+            return true
         } catch {
             statusText = error.localizedDescription
+            return false
         }
     }
 
@@ -891,8 +1056,42 @@ final class IconLibraryStore: ObservableObject {
         (try? metadataURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
 
+    /// A missing library folder that has come back (the drive plugged in) is
+    /// opened as usual; one still missing stops the load.
+    private func checkLibraryFolder() throws {
+        guard libraryFolderMissing else { return }
+        if LibraryLocation.isLibrary(rootURL) {
+            libraryFolderMissing = false
+            isShowingMissingLibrary = false
+            LibraryLocation.prepare(rootURL)
+            return
+        }
+        throw MetadataError.libraryFolderMissing(rootURL.path)
+    }
+
+    /// Try Again in the "Library folder not found" alert. Asks once more
+    /// while the folder is still missing; switching back to the app only
+    /// retries quietly.
+    func retryMissingLibrary() async {
+        await reload()
+        if libraryFolderMissing { isShowingMissingLibrary = true }
+    }
+
+    /// True when the gallery holds at least one icon.
+    private func collectionHasIcons() -> Bool {
+        ((try? FileManager.default.contentsOfDirectory(atPath: collectionURL.path)) ?? [])
+            .contains { $0.hasSuffix("_1024.png") }
+    }
+
     private func loadMetadata() throws -> IconMetadata {
         guard FileManager.default.fileExists(atPath: metadataURL.path) else {
+            // A new library has no file yet. One whose gallery has icons lost
+            // it: an empty file saved now would wipe every name, crop and
+            // collection, and there is nothing for a backup to copy.
+            if collectionHasIcons() {
+                metadataUnreadable = true
+                throw MetadataError.missing
+            }
             metadataUnreadable = false
             return .empty
         }
@@ -929,8 +1128,17 @@ final class IconLibraryStore: ObservableObject {
         throw IconCropRenderer.RenderError.unreadableImage
     }
 
+    /// Why nothing may be written to the library right now, if anything.
+    var writeBlocker: MetadataError? {
+        if libraryFolderMissing { return .libraryFolderMissing(rootURL.path) }
+        if metadataUnreadable {
+            return FileManager.default.fileExists(atPath: metadataURL.path) ? .unreadable : .missing
+        }
+        return nil
+    }
+
     func saveMetadata(_ metadata: IconMetadata) throws {
-        guard !metadataUnreadable else { throw MetadataError.unreadable }
+        if let writeBlocker { throw writeBlocker }
         backups.snapshot()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1018,5 +1226,24 @@ final class IconLibraryStore: ObservableObject {
         let modified = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
         let size = values?.fileSize ?? 0
         return "\(modified)-\(size)"
+    }
+}
+
+/// A backup that can stand in for a damaged or missing icons.meta.json.
+struct MetadataRestoreOffer: Equatable {
+    let backup: URL
+    let date: Date
+    let fileMissing: Bool
+
+    var dateText: String { date.formatted(date: .abbreviated, time: .shortened) }
+
+    var title: String {
+        fileMissing ? "icons.meta.json is missing" : "icons.meta.json can't be read"
+    }
+
+    var message: String {
+        let kept = fileMissing ? "" : " The damaged file is kept in backups/metadata."
+        let syncing = fileMissing ? " If it is only still syncing from the cloud, choose Not Now and press ⌘R once it is back." : ""
+        return "It holds every icon's name, crop and collection. Restore the newest backup, from \(dateText)?\(kept)\(syncing)"
     }
 }

@@ -113,6 +113,10 @@ struct RenameSuggestionService {
     /// "Vera Option 1", "appAudit Minimal Option 5", "mac os icon . github icon
     /// sitting on a shelf" all name the project an icon was made for, and an
     /// AI description of the artwork would throw that away.
+    ///
+    /// A name needs a generator's mark as well (an export prefix, a hash, a
+    /// size or date stamp, a version tag): "UI", "Go", "Minimal" or
+    /// "Option 2" carry none, so they were typed by someone and stay.
     static func isMachineGenerated(_ name: String) -> Bool {
         let lowered = name.lowercased().trimmingCharacters(in: .whitespaces)
 
@@ -124,15 +128,29 @@ struct RenameSuggestionService {
             .components(separatedBy: CharacterSet(charactersIn: " _-.,()@—"))
             .filter { !$0.isEmpty }
 
+        // A word someone chose: letters only, two or more, not filler.
         let meaningful = tokens.filter { token in
-            if noiseWords.contains(token) { return false }
-            if token.range(of: #"^\d+(x\d+)?$"#, options: .regularExpression) != nil { return false } // 12, 1024x1024
-            if token.range(of: #"^[0-9a-f]{6,}$"#, options: .regularExpression) != nil { return false } // hashes
-            if token.rangeOfCharacter(from: .decimalDigits) != nil { return false }                   // v02, glass2, job ids
-            return token.count >= 3
+            !noiseWords.contains(token)
+                && token.count >= 2
+                && token.allSatisfy(\.isLetter)
         }
-        return meaningful.isEmpty
+        guard meaningful.isEmpty else { return false }
+
+        return tokens.contains { token in
+            generatorWords.contains(token)
+                || token.range(of: #"^\d+x\d+$"#, options: .regularExpression) != nil            // 1024x1024
+                || token.range(of: #"^\d{4,}$"#, options: .regularExpression) != nil              // 2026, 0787, job ids
+                || token.range(of: #"^(?=.*\d)[0-9a-f]{6,}$"#, options: .regularExpression) != nil // hashes
+                || (token.rangeOfCharacter(from: .decimalDigits) != nil
+                    && token.rangeOfCharacter(from: .letters) != nil)                            // v02, var3, glass2
+        }
     }
+
+    /// Words only an exporter or a generator writes into a file name.
+    private static let generatorWords: Set<String> = [
+        "img", "image", "images", "chatgpt", "gemini", "generated", "midjourney", "mj", "httpss", "run",
+        "matrix", "media", "asset", "assets", "screenshot", "untitled", "download"
+    ]
 
     /// Words that appear in generated names without saying anything about the
     /// icon: export prefixes, platform words, prompt filler, style tags, dates.

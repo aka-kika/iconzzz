@@ -8,14 +8,21 @@ import AppKit
 /// arrows never move in two places at once.
 @MainActor
 enum KeyboardRouter {
+    /// ⌘? or ⌘/, by the character the layout types.
+    static func opensShortcuts(modifiers: NSEvent.ModifierFlags, characters: String?) -> Bool {
+        modifiers.contains(.command) && !modifiers.contains(.option) && !modifiers.contains(.control)
+            && ["?", "/"].contains(characters ?? "")
+    }
+
     static func handle(_ event: NSEvent, store: IconLibraryStore?) -> NSEvent? {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
         // ⌘? — macOS would open the Help menu's search; here it opens the
         // shortcut list instead, which is the help this app has. ⌘/ too: it is
-        // the same key, and easy to press without Shift.
-        if modifiers.contains(.command), !modifiers.contains(.option), !modifiers.contains(.control),
-           event.keyCode == 44 || ["?", "/"].contains(event.charactersIgnoringModifiers ?? "") {
+        // the same key, and easy to press without Shift. Matched by the
+        // character, never the key code: code 44 is "-" on a German keyboard,
+        // where ⌘- makes the icons smaller.
+        if Self.opensShortcuts(modifiers: modifiers, characters: event.charactersIgnoringModifiers) {
             post(.showShortcuts)
             return nil
         }

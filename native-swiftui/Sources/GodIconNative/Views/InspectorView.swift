@@ -158,8 +158,9 @@ struct InspectorView: View {
                     .padding(.vertical, 4)
 
                 InspectorActionRow(title: "Move to Trash", systemImage: "trash", role: .destructive) {
-                    Task { await store.moveIconToTrash(item) }
+                    store.requestTrash(item)
                 }
+                .disabled(store.selectedIDs.count > 1)
             }
 
             Spacer()
@@ -372,6 +373,7 @@ private struct InspectorActionRow: View {
                 Image(systemName: systemImage)
                     .frame(width: 18)
                     .foregroundStyle(role == .destructive ? Color.red : Color.secondary)
+                    .accessibilityHidden(true)
                 Text(title)
                     .foregroundStyle(role == .destructive ? Color.red : Color.primary)
                 Spacer()
@@ -386,6 +388,7 @@ private struct InspectorActionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
         .onHover { isHovering = $0 }
     }
 }

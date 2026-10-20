@@ -170,7 +170,7 @@ struct IconGridView: View {
         Divider()
         Button("Move to Trash", role: .destructive) {
             selectFirst()
-            Task { await store.moveIconToTrash(item) }
+            store.requestTrash(item)
         }
         .disabled(ids.count > 1)
     }

@@ -95,13 +95,16 @@ struct IconExporter {
         try? String(contentsOf: exportRoot.appendingPathComponent(tintFile), encoding: .utf8)
     }
 
-    /// Builds `AppIcon-Dark.iconset` / `.icns` when dark renditions exist.
+    /// Builds `AppIcon-Dark.iconset` / `.icns` from the dark renditions. An
+    /// Icon Composer icon always has them; a missing size (a render that
+    /// failed) fails the export instead of shipping it without a dark icon.
     private func exportDarkVariant(iconName: String, sourceFolderURL: URL, into exportRoot: URL) throws {
         let fm = FileManager.default
-        let available = entries.allSatisfy {
-            fm.fileExists(atPath: sourceFolderURL.appendingPathComponent("\(iconName)_\($0.size)_dark.png").path)
+        if let missing = entries.first(where: {
+            !fm.fileExists(atPath: sourceFolderURL.appendingPathComponent("\(iconName)_\($0.size)_dark.png").path)
+        }) {
+            throw ExportError.missingDarkSize(missing.size)
         }
-        guard available else { return }
 
         let iconset = exportRoot.appendingPathComponent("AppIcon-Dark.iconset", isDirectory: true)
         try fm.createDirectory(at: iconset, withIntermediateDirectories: true)
@@ -164,12 +167,15 @@ struct IconExporter {
 
     enum ExportError: LocalizedError {
         case missingSize(Int)
+        case missingDarkSize(Int)
         case icnsFailed(String)
 
         var errorDescription: String? {
             switch self {
             case .missingSize(let size):
                 "Missing the \(size)px render. Save the crop again, then export."
+            case .missingDarkSize(let size):
+                "Missing the \(size)px dark render. Save the icon in Icon Composer again, then export."
             case .icnsFailed(let message):
                 message.isEmpty ? "Could not compile AppIcon.icns." : "iconutil: \(message)"
             }

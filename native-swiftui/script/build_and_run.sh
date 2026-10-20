@@ -93,6 +93,11 @@ build_app_icon() {
 
 build_app_icon
 
+# What's new: one Markdown file per version, shown once after an update.
+if [[ -d "$LIBRARY_ROOT/docs/release-notes" ]]; then
+  cp -R "$LIBRARY_ROOT/docs/release-notes" "$APP_RESOURCES/release-notes"
+fi
+
 cat >"$INFO_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -194,6 +199,20 @@ install_app() {
 # exists. Written to dist/iconzzz-<version>.dmg.
 make_dmg() {
   local dmg="$DIST_DIR/$APP_NAME-$MARKETING_VERSION.dmg"
+  local notarize=0
+  if [[ "$SIGN_IDENTITY" != "-" ]] && xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
+    notarize=1
+  fi
+  # The app inside is notarized and stapled first, so a copy dragged out of
+  # the DMG opens without a network check, offline too.
+  if [[ "$notarize" == 1 ]]; then
+    local app_zip
+    app_zip="$(mktemp -d)/$APP_NAME.zip"
+    /usr/bin/ditto -c -k --keepParent "$APP_BUNDLE" "$app_zip"
+    xcrun notarytool submit "$app_zip" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP_BUNDLE"
+    xcrun stapler validate "$APP_BUNDLE"
+  fi
   local stage
   stage="$(mktemp -d)"
   cp -R "$APP_BUNDLE" "$stage/"
@@ -214,7 +233,7 @@ make_dmg() {
   if [[ "$SIGN_IDENTITY" != "-" ]]; then
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$dmg"
   fi
-  if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
+  if [[ "$notarize" == 1 ]]; then
     xcrun notarytool submit "$dmg" --keychain-profile "$NOTARY_PROFILE" --wait
     xcrun stapler staple "$dmg"
   else

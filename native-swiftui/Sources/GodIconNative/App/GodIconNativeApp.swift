@@ -323,7 +323,9 @@ struct GodIconNativeApp: App {
                 post(.trashSelectedIcon)
             }
             .keyboardShortcut(.delete, modifiers: store.currentCollection == nil ? [.command] : [.command, .option])
-            .disabled(store.selectedItem == nil)
+            // One icon at a time, as in the grid's menu: with several
+            // selected it would trash only the one in the Inspector.
+            .disabled(store.selectedItem == nil || store.selectedIDs.count > 1)
         }
 
         // No help book ships with this app; Help holds the shortcut list.
@@ -332,6 +334,11 @@ struct GodIconNativeApp: App {
                 post(.showShortcuts)
             }
             .keyboardShortcut("?", modifiers: [.command])
+
+            Button("What's New in iconzzz") {
+                post(.showWhatsNew)
+            }
+            .disabled(WhatsNew.notes(for: WhatsNew.currentVersion) == nil)
         }
     }
 

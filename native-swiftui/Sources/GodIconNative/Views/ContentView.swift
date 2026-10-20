@@ -26,6 +26,13 @@ struct ContentView: View {
     @State private var inspectorFolded = false
     @State private var lastWidth: CGFloat = 0
     @State private var renameTargetID: String?
+    /// "Do not ask again" in the Move to Trash question.
+    @AppStorage(IconLibraryStore.confirmsTrashKey) private var confirmsTrash = true
+    private var trashQuestionSuppressed: Binding<Bool> {
+        Binding(get: { !confirmsTrash }, set: { confirmsTrash = !$0 })
+    }
+    /// The release notes on show: once after an update, or from the Help menu.
+    @State private var whatsNew: [WhatsNew.Line]?
 
     var body: some View {
         handlingCommands(library)
@@ -54,6 +61,37 @@ struct ContentView: View {
                 }
                 Button("Cancel", role: .cancel) { }
             }
+            // The library folder from Settings is gone: an unplugged drive or a
+            // moved folder. Nothing is set up in its place.
+            .alert("Library folder not found", isPresented: $store.isShowingMissingLibrary) {
+                Button("Try Again") { Task { await store.retryMissingLibrary() } }
+                Button("Choose Folder…") { LibraryLocation.chooseNewLocation(current: store.rootURL) }
+                Button("Not Now", role: .cancel) { }
+            } message: {
+                Text("iconzzz can't find the library at \(store.rootURL.path). If it is on a drive, connect it and try again. Nothing was changed.")
+            }
+            .confirmationDialog(
+                store.trashConfirmationTitle,
+                isPresented: Binding(get: { store.trashCandidate != nil }, set: { if !$0 { store.trashCandidate = nil } }),
+                presenting: store.trashCandidate
+            ) { item in
+                Button("Move to Trash", role: .destructive) { Task { await store.moveIconToTrash(item) } }
+                Button("Cancel", role: .cancel) { }
+            } message: { _ in
+                Text("Its sizes, export and original go with it. ⌘Z puts it back until your next change; after that it is in the Finder Trash.")
+            }
+            .dialogSuppressionToggle(isSuppressed: trashQuestionSuppressed)
+            // A damaged or missing icons.meta.json, with a backup to stand in.
+            .alert(
+                store.restoreOffer?.title ?? "",
+                isPresented: Binding(get: { store.restoreOffer != nil }, set: { if !$0 { store.restoreOffer = nil } }),
+                presenting: store.restoreOffer
+            ) { offer in
+                Button("Restore Backup") { Task { await store.restoreMetadata(from: offer) } }
+                Button("Not Now", role: .cancel) { }
+            } message: { offer in
+                Text(offer.message)
+            }
             .onChange(of: renaming) {
                 // Kept apart: the alert clears `renaming` as it closes.
                 if let collection = renaming {
@@ -63,6 +101,15 @@ struct ContentView: View {
             }
             .task {
                 store.startWatchingIconComposer()
+                if WhatsNew.shouldShow() {
+                    whatsNew = WhatsNew.notes(for: WhatsNew.currentVersion)
+                }
+            }
+            .sheet(isPresented: Binding(get: { whatsNew != nil }, set: { if !$0 { whatsNew = nil; WhatsNew.markSeen() } })) {
+                WhatsNewSheet(appName: "iconzzz", lines: whatsNew ?? []) {
+                    whatsNew = nil
+                    WhatsNew.markSeen()
+                }
             }
             .overlay {
                 if store.isShowingShortcuts {
@@ -307,12 +354,15 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .trashSelectedIcon)) { _ in
-            if let item = store.selectedItem {
-                Task { await store.moveIconToTrash(item) }
+            if let item = store.selectedItem, store.selectedIDs.count <= 1 {
+                store.requestTrash(item)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .showShortcuts)) { _ in
             store.isShowingShortcuts.toggle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .showWhatsNew)) { _ in
+            whatsNew = WhatsNew.notes(for: WhatsNew.currentVersion)
         }
         .onReceive(NotificationCenter.default.publisher(for: .copySelectedColors)) { _ in
             if let item = store.selectedItem { store.copyColors(of: item) }
@@ -383,8 +433,13 @@ struct ContentView: View {
         // moving files and saving metadata after every rename.
         let minutes = max(1, Int((Double(plan.toDescribe) * 0.9 / 60).rounded()))
         let time = plan.toDescribe == 0 ? "A few seconds" : "About \(minutes) min"
+        let shown = plan.renameNames.prefix(12).joined(separator: ", ")
+        let more = plan.renameNames.count > 12 ? " and \(plan.renameNames.count - 12) more" : ""
+        let renamed = plan.toRename == 0
+            ? "No icon has a machine-made name (Img 1044, mj var3…), so none is renamed."
+            : "\(plan.toRename) icons with machine-made names get renamed after what they show: \(shown)\(more)."
         return """
-        \(plan.toRename) icons with machine-made names (Img 1044, mj var3…) get renamed after what they show.
+        \(renamed)
 
         The other \(plan.toKeep) keep their names — ones you chose, and ones Apple Intelligence already named — and become searchable by what they show.
 

@@ -34,10 +34,21 @@ struct IconTileView: View {
                     .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: max(2, size * 0.028))
             }
             .shadow(color: .black.opacity(isSelected ? 0.18 : 0.08), radius: isSelected ? size * 0.12 : size * 0.05, y: size * 0.04)
-            .accessibilityLabel(item.displayName)
             .task(id: "\(item.id)|\(item.imageRevision)|\(isMono)|\(monoStyleRaw)|\(isDark)|\(tintTag)") {
                 await loadMono(isDark: isDark)
             }
+            // One element per tile, read by name, so VoiceOver never meets an
+            // unlabeled button in the grid.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.displayName)
+            .accessibilityValue(accessibilityValue)
+    }
+
+    /// What the picture alone does not say: used, or edited in Icon Composer.
+    private var accessibilityValue: String {
+        [item.isUsed ? "Used" : nil, item.hasComposerDocument ? "Icon Composer" : nil]
+            .compactMap { $0 }
+            .joined(separator: ", ")
     }
 
     private func revision(isDark: Bool) -> String {

@@ -116,12 +116,21 @@ extension IconLibraryStore {
         }
         if let message { statusText = message }
         registerUndo { [weak self] in
-            guard let self else { return }
+            guard let self else { return false }
+            let current = self.metadata.collections
             self.metadata.collections = previous
-            try? self.saveMetadata(self.metadata)
+            do {
+                try self.saveMetadata(self.metadata)
+            } catch {
+                // The window keeps showing what is on disk.
+                self.metadata.collections = current
+                self.statusText = "Can't undo: \(error.localizedDescription)"
+                return false
+            }
             if let id = self.selection.collectionID, !previous.contains(where: { $0.id == id }) {
                 self.selection = .active
             }
+            return true
         }
     }
 

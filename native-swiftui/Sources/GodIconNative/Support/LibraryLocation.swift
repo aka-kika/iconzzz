@@ -58,6 +58,13 @@ enum LibraryLocation {
         return defaultURL
     }
 
+    /// True when `url` is the folder saved in Settings › General, which was a
+    /// library when it was picked.
+    static func isSavedLocation(_ url: URL) -> Bool {
+        guard let saved = UserDefaults.standard.string(forKey: key) else { return false }
+        return URL(fileURLWithPath: saved).standardizedFileURL.path == url.standardizedFileURL.path
+    }
+
     /// True when the folder already holds an iconzzz library.
     static func isLibrary(_ url: URL) -> Bool {
         let fm = FileManager.default

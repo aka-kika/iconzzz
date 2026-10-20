@@ -238,41 +238,71 @@ struct IconComposerService {
         collectionURL: URL
     ) throws {
         guard Self.isAvailable else { throw ComposerError.toolMissing }
+        try renderSet(name: name, outputURL: outputURL, collectionURL: collectionURL) { appearance, master in
+            try render(document, appearance: appearance, size: 1024, to: master)
+        }
+    }
 
+    /// The same, with `renderMaster` drawing one appearance at 1024 into the
+    /// file it is given. Kept apart so a test can stand in for ictool.
+    func renderSet(
+        name: String,
+        outputURL: URL,
+        collectionURL: URL,
+        renderMaster: (Appearance, URL) throws -> Void
+    ) throws {
+        let fm = FileManager.default
         let targetFolder = outputURL.appendingPathComponent(name, isDirectory: true)
-        try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: collectionURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outputURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: collectionURL, withIntermediateDirectories: true)
 
-        let scratch = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("iconzzz-composer-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        // Both appearances are rendered into a hidden folder beside the set
+        // and swapped in only when every size of both worked: a dark pass
+        // that fails leaves the current light and dark sets as they were.
+        let staging = outputURL.appendingPathComponent(".rendering-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
 
         for appearance in Appearance.allCases {
             // One 1024 render per appearance, then plain downscales. ictool is
             // rendering the same artwork at every size anyway, and this keeps a
             // save to two tool runs instead of fourteen.
-            let master = scratch.appendingPathComponent("\(appearance.rawValue).png")
-            try render(document, appearance: appearance, size: 1024, to: master)
+            let master = staging.appendingPathComponent("\(name)_1024\(appearance.fileSuffix).png")
+            try renderMaster(appearance, master)
 
             guard let source = NSImage(contentsOf: master) else { throw ComposerError.renderFailed("empty render") }
 
-            for size in Self.sizes {
-                let fileURL = targetFolder.appendingPathComponent("\(name)_\(size)\(appearance.fileSuffix).png")
-                if size == 1024 {
-                    try FileManager.default.replaceFile(at: fileURL, withContentsOf: master)
-                } else {
-                    try writePNG(downscale(source, to: size), to: fileURL)
-                }
-            }
-
-            if appearance == .light {
-                try FileManager.default.placeGalleryImage(
-                    collectionURL.appendingPathComponent("\(name)_1024.png"),
-                    from: targetFolder.appendingPathComponent("\(name)_1024.png")
+            for size in Self.sizes where size != 1024 {
+                try writePNG(
+                    downscale(source, to: size),
+                    to: staging.appendingPathComponent("\(name)_\(size)\(appearance.fileSuffix).png")
                 )
             }
         }
+
+        // Anything else kept in the set's folder (a hand-made .icns, an
+        // .appiconset) comes along, as it did when renders were written in place.
+        for file in (try? fm.contentsOfDirectory(at: targetFolder, includingPropertiesForKeys: nil)) ?? []
+        where !fm.fileExists(atPath: staging.appendingPathComponent(file.lastPathComponent).path) {
+            try fm.copyItem(at: file, to: staging.appendingPathComponent(file.lastPathComponent))
+        }
+
+        // The old set steps aside until the new one is in place.
+        let old = outputURL.appendingPathComponent(".replaced-\(UUID().uuidString)", isDirectory: true)
+        let hadOld = fm.fileExists(atPath: targetFolder.path)
+        if hadOld { try fm.moveItem(at: targetFolder, to: old) }
+        do {
+            try fm.moveItem(at: staging, to: targetFolder)
+        } catch {
+            if hadOld { try? fm.moveItem(at: old, to: targetFolder) }
+            throw error
+        }
+        if hadOld { try? fm.removeItem(at: old) }
+
+        try fm.placeGalleryImage(
+            collectionURL.appendingPathComponent("\(name)_1024.png"),
+            from: targetFolder.appendingPathComponent("\(name)_1024.png")
+        )
     }
 
     private func render(_ document: URL, appearance: Appearance, size: Int, to destination: URL) throws {
@@ -340,10 +370,14 @@ struct IconComposerService {
             return file // The other render finished first; same document, same pixels.
         }
 
-        // Drop stale previews of this rendition now that the fresh one is in.
+        // Drop previews of this rendition older than the fresh one. Only older:
+        // a render that started before a save and finishes late must not
+        // delete the newer file another tile was just handed.
         if let old = try? fm.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil) {
             for url in old where url.lastPathComponent.hasPrefix("\(rendition)-") && url.lastPathComponent != file.lastPathComponent {
-                try? fm.removeItem(at: url)
+                if let other = Self.previewStamp(of: url), other < stamp {
+                    try? fm.removeItem(at: url)
+                }
             }
         }
         return file
@@ -357,18 +391,33 @@ struct IconComposerService {
         }
     }
 
+    /// The document date a cached preview was made from: the number after
+    /// the last "-" in "<rendition>[-<tint>]-<stamp>.png".
+    static func previewStamp(of url: URL) -> Int? {
+        url.deletingPathExtension().lastPathComponent
+            .split(separator: "-").last
+            .flatMap { Int($0) }
+    }
+
     private static let previewCacheURL: URL = FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("com.akakika.iconzzz", isDirectory: true)
         .appendingPathComponent("renditions", isDirectory: true)
 
-    private static func newestModification(inside package: URL) -> Date {
-        var newest = modificationDate(of: package) ?? .distantPast
-        let enumerator = FileManager.default.enumerator(at: package, includingPropertiesForKeys: [.contentModificationDateKey])
+    /// The newest date of what Icon Composer writes: `icon.json` and the
+    /// assets. Hidden files are left out, and so is the package's own date,
+    /// which moves whenever Finder drops a `.DS_Store` in it; neither is a save.
+    static func newestModification(inside package: URL) -> Date {
+        var newest: Date?
+        let enumerator = FileManager.default.enumerator(
+            at: package,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )
         while let url = enumerator?.nextObject() as? URL {
-            if let date = modificationDate(of: url), date > newest { newest = date }
+            if let date = modificationDate(of: url), date > (newest ?? .distantPast) { newest = date }
         }
-        return newest
+        return newest ?? modificationDate(of: package) ?? .distantPast
     }
 
     private static func firstDescription(in plistText: String) -> String? {
@@ -438,15 +487,5 @@ struct IconComposerService {
                 "Icon Composer render failed: \(message)"
             }
         }
-    }
-}
-
-private extension FileManager {
-    /// Overwrites `url` with the bytes of `source`.
-    func replaceFile(at url: URL, withContentsOf source: URL) throws {
-        if fileExists(atPath: url.path) {
-            try removeItem(at: url)
-        }
-        try copyItem(at: source, to: url)
     }
 }

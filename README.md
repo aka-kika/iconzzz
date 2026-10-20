@@ -31,7 +31,7 @@ iconzzz is a Mac app for people who make a lot of app icons. Drop in images and 
 **Crop to Apple's shape**
 - Drag, zoom and round each icon in a live preview drawn as Apple's continuous squircle.
 - Roundness starts at Apple's icon-grid radius (185.4 / 824) and can be changed per icon.
-- Non-destructive: every icon keeps its original, so any crop can be redone, even months later.
+- Non-destructive: every icon keeps its original, so any crop can be redone, even months later. Icons imported before 0.5.0 keep their first saved crop as the original; Start Over from Imported Original goes back to the full imported file while it is still in `done/`.
 
 **Named by Apple Intelligence**
 - Imported icons are named after what they show — `046 mj app d25719` becomes `Golden Mask Figure`.

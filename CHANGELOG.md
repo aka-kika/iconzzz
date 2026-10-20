@@ -1,5 +1,42 @@
 # Changelog
 
+## 2026-10-20 — 0.8.3
+
+Fixes from the code review of 2026-10-20: all 23 findings, starting with the five ways to lose icons.
+
+### Fixed
+
+- **A missing `icons.meta.json` is never saved over.** When the file is gone but `collection/` has icons (moved, evicted to the cloud, still copying), nothing is saved or imported and the status line points at `backups/metadata`. The file is read again once it is back.
+- **A library folder that is missing is not set up again.** A folder chosen in Settings that is not there (unplugged drive, moved folder) shows "Library folder not found" with Try Again and Choose Folder; imports wait.
+- **Move to Trash that fails halfway puts every file back**, and so does one whose metadata save fails after the files went to the Trash.
+- **Name Library and Rename with Apple Intelligence stop on a failed save.** The icon being renamed goes back under its old name, so files and metadata never disagree.
+- **An Icon Composer save renders into a staging folder** and swaps in only when light and dark both worked; a failed dark pass keeps the current sets.
+- **Undo reports its real result.** "Undone" only when it worked; Save and Import drop the older undo only once they changed something; a naming run clears it when it starts.
+- **No safety copy, no change:** Trash, rename and naming runs stop when the metadata checkpoint cannot be written.
+- **Hidden icons leave the selection** when a search or colour filter hides them.
+- **Move to Trash is off for a multi-selection** in the menu, `⌘⌫` and the Inspector.
+- **Export fails** when an Icon Composer icon is missing a dark size.
+- **Name Library** renames only names with a generator's mark (export prefix, hash, size or date stamp, version tag).
+- **Open in Icon Composer** hands an icon from before 0.5.0 its imported file from `done/`, or warns that rounded corners may show.
+- **`⌘?`** is matched by character, so `⌘-` works on German keyboards.
+- **A `.DS_Store` inside an `.icon` package** no longer counts as a save; the watcher takes the last `.icon` folder in a path.
+- **Mono previews** prune only older files.
+- **Colour search:** exact swatches also match lightness; icons not read yet stay in the results.
+
+### Changed
+
+- **Move to Trash asks first**, with Do not ask again.
+- **A damaged or missing `icons.meta.json` offers the newest readable backup**; the damaged file is kept as `damaged.icons.meta.<stamp>.json`.
+- **Name Library's confirmation lists the names** it will change.
+- **VoiceOver:** grid tiles read their name (and Used / Icon Composer), Inspector actions their title.
+- **`dmg` mode notarizes and staples the app** before packing it.
+- **Docs:** `input/` is legacy; a rename keeps the export current; icons from before 0.5.0 keep their first saved crop as the original.
+
+### New
+
+- **What's new** sheet once after each update, and Help › What's New in iconzzz, from `docs/release-notes/<version>.md`.
+- **Tests:** `swift test` in `native-swiftui/`, each on a throwaway library in a temporary folder.
+
 ## 2026-10-17 — 0.8.2
 
 Fixes from the Argon code review of 2026-10-17, and a smaller library on disk.

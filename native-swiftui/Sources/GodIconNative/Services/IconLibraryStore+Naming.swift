@@ -11,6 +11,8 @@ struct LibraryNamingProgress: Equatable {
 struct LibraryNamingPlan {
     /// Machine-made names that will be replaced by what the artwork shows.
     let toRename: Int
+    /// Those names, so she sees which ones change before the run.
+    let renameNames: [String]
     /// Chosen names that stay; these only get a searchable description.
     let toKeep: Int
     /// Icons still to be looked at. A stopped run resumes where it left off.
@@ -140,6 +142,49 @@ extension IconLibraryStore {
         }
     }
 
+    /// icons.meta.json could not be saved during a naming run, so the run
+    /// stopped. `restored` says whether the icon renamed last went back
+    /// under its old name.
+    struct NamingSaveFailure: LocalizedError {
+        let icon: String
+        let underlying: Error
+        let restored: Bool
+
+        var errorDescription: String? {
+            let reason = underlying.localizedDescription
+            return restored
+                ? "Stopped: icons.meta.json could not be saved, so \(icon) keeps its name. \(reason)"
+                : "Stopped: icons.meta.json could not be saved and \(icon) could not be put back under its old name. \(reason)"
+        }
+    }
+
+    /// Renames one icon for a naming run and saves straight away, so the
+    /// files and icons.meta.json never disagree: a save that fails puts the
+    /// files back under the old name and throws `NamingSaveFailure`. A move
+    /// that fails throws its own error, with nothing changed.
+    func renameAndSave(_ id: String, to suggestion: String) throws -> String {
+        let newID = try moveIcon(id, to: suggestion)
+        guard newID != id else { return id }
+        do {
+            try saveMetadata(metadata)
+        } catch {
+            throw NamingSaveFailure(icon: id, underlying: error, restored: revertRename(old: id, new: newID))
+        }
+        return newID
+    }
+
+    /// Moves an icon back to its old name and drops the alias the rename
+    /// gave it. Does not save metadata.
+    @discardableResult
+    func revertRename(old: String, new: String) -> Bool {
+        guard (try? moveIcon(new, to: old, keepAlias: false)) != nil else { return false }
+        metadata.aliases[old]?.removeAll { $0 == new || $0 == old }
+        if metadata.aliases[old]?.isEmpty == true {
+            metadata.aliases[old] = nil
+        }
+        return true
+    }
+
     // MARK: - One icon at a time
 
     /// Fills the Name field from what the selected icon looks like. Does not
@@ -189,13 +234,21 @@ extension IconLibraryStore {
             return
         }
 
+        do {
+            try backups.checkpoint("before rename selection")
+        } catch {
+            statusText = "Rename stopped: \(error.localizedDescription)"
+            return
+        }
+        // An older undo would act on names this run is changing.
+        clearUndo()
         isSuggestingName = true
         defer { isSuggestingName = false }
-        backups.checkpoint("before rename selection")
 
         let service = RenameSuggestionService()
         var renames: [(old: String, new: String)] = []
         var skipped = 0
+        var saveFailure: String?
 
         for (index, item) in targets.enumerated() {
             statusText = "Naming \(index + 1) of \(targets.count)..."
@@ -205,27 +258,38 @@ extension IconLibraryStore {
             }
             metadata.descriptions[item.id] = suggestion
             do {
-                let newID = try moveIcon(item.id, to: suggestion)
+                // Saved before the next slow suggestion, so a quit mid-batch
+                // leaves nothing under the old name.
+                let newID = try renameAndSave(item.id, to: suggestion)
                 if newID != item.id {
                     renames.append((item.id, newID))
-                    // The files are under the new name now; the metadata on
-                    // disk must say so before the next slow suggestion, so a
-                    // quit mid-batch leaves nothing under the old name.
-                    try? saveMetadata(metadata)
                 } else {
                     skipped += 1
                 }
+            } catch let failure as NamingSaveFailure {
+                saveFailure = failure.localizedDescription
+                break
             } catch {
                 skipped += 1
             }
         }
 
-        try? saveMetadata(metadata)
+        if saveFailure == nil {
+            do {
+                try saveMetadata(metadata)
+            } catch {
+                saveFailure = "Stopped: icons.meta.json could not be saved. \(error.localizedDescription)"
+            }
+        }
         await reload()
         registerRenameUndo(renames)
-        statusText = skipped == 0
-            ? "Renamed \(renames.count) icons"
-            : "Renamed \(renames.count) icons, skipped \(skipped)"
+        if let saveFailure {
+            statusText = renames.isEmpty ? saveFailure : "\(saveFailure) Renamed \(renames.count) before that."
+        } else {
+            statusText = skipped == 0
+                ? "Renamed \(renames.count) icons"
+                : "Renamed \(renames.count) icons, skipped \(skipped)"
+        }
     }
 
     // MARK: - The whole library
@@ -237,6 +301,7 @@ extension IconLibraryStore {
         let renamable = items.filter(isRenamableByLibraryRun)
         return LibraryNamingPlan(
             toRename: renamable.count,
+            renameNames: renamable.map(\.displayName).sorted { $0.localizedStandardCompare($1) == .orderedAscending },
             toKeep: items.count - renamable.count,
             toDescribe: items.filter { metadata.descriptions[$0.id] == nil }.count
         )
@@ -259,7 +324,15 @@ extension IconLibraryStore {
             statusText = reason
             return
         }
-        backups.checkpoint("before library naming")
+        do {
+            try backups.checkpoint("before library naming")
+        } catch {
+            statusText = "Name Library stopped: \(error.localizedDescription)"
+            return
+        }
+        // An older undo would act on names this run is changing, and a run
+        // that renames nothing must not leave it for ⌘Z.
+        clearUndo()
         libraryNamingTask = Task { [weak self] in
             await self?.runLibraryNaming()
             self?.libraryNamingTask = nil
@@ -278,6 +351,8 @@ extension IconLibraryStore {
         let startedAt = Date()
         var renames: [(old: String, new: String)] = []
         var failed = 0
+        // Set when icons.meta.json could not be saved: the run stops there.
+        var saveFailure: String?
 
         libraryNaming = LibraryNamingProgress(done: 0, total: queue.count, renamed: 0)
 
@@ -298,14 +373,23 @@ extension IconLibraryStore {
                     }
                 }
 
-                if entry.renamable, let description,
-                   let newID = try? moveIcon(entry.id, to: description), newID != entry.id {
-                    renames.append((entry.id, newID))
-                    // Files have moved; the metadata on disk and the grid must
-                    // say so now, not twenty icons from now, so she can keep
-                    // working on any icon while the run goes.
-                    try? saveMetadata(metadata)
-                    await reload()
+                if entry.renamable, let description {
+                    // Files move, and the metadata on disk and the grid say so
+                    // now, not twenty icons from now, so she can keep working
+                    // on any icon while the run goes. A failed save stops the
+                    // run with this icon back under its old name.
+                    do {
+                        let newID = try renameAndSave(entry.id, to: description)
+                        if newID != entry.id {
+                            renames.append((entry.id, newID))
+                            await reload()
+                        }
+                    } catch let failure as NamingSaveFailure {
+                        saveFailure = failure.localizedDescription
+                        break
+                    } catch {
+                        // The move failed and was rolled back; the icon keeps its name.
+                    }
                 }
             }
 
@@ -315,19 +399,32 @@ extension IconLibraryStore {
             // Descriptions are cheap to lose but slow to make; save them as
             // the run goes, so stopping or quitting loses at most a few.
             if (index + 1) % 20 == 0 {
-                try? saveMetadata(metadata)
+                do {
+                    try saveMetadata(metadata)
+                } catch {
+                    saveFailure = "Stopped: icons.meta.json could not be saved. \(error.localizedDescription)"
+                    break
+                }
                 writeRenameLog(renames, startedAt: startedAt)
                 await reload()
             }
         }
 
-        try? saveMetadata(metadata)
+        if saveFailure == nil {
+            do {
+                try saveMetadata(metadata)
+            } catch {
+                saveFailure = "Stopped: icons.meta.json could not be saved. \(error.localizedDescription)"
+            }
+        }
         writeRenameLog(renames, startedAt: startedAt)
         await reload()
         registerRenameUndo(renames)
 
         let processed = libraryNaming?.done ?? 0
-        if Task.isCancelled {
+        if let saveFailure {
+            statusText = "\(saveFailure) \(renames.count) renamed before that."
+        } else if Task.isCancelled {
             statusText = "Stopped at \(processed) of \(queue.count) — \(renames.count) renamed. Run it again to carry on."
         } else if failed > 0 {
             statusText = "Library named — \(renames.count) renamed, \(failed) Apple Intelligence could not describe"
@@ -339,22 +436,38 @@ extension IconLibraryStore {
     // MARK: - Undo and the paper trail
 
     /// One ⌘Z puts every name from the batch back. Descriptions stay: they
-    /// are still true of the artwork.
+    /// are still true of the artwork. Nothing renamed leaves no undo.
     func registerRenameUndo(_ renames: [(old: String, new: String)]) {
-        guard !renames.isEmpty else { return }
+        guard !renames.isEmpty else {
+            clearUndo()
+            return
+        }
         registerUndo { [weak self] in
-            guard let self else { return }
-            self.backups.checkpoint("before undo rename")
-            for rename in renames.reversed() {
-                if (try? self.moveIcon(rename.new, to: rename.old, keepAlias: false)) != nil {
-                    self.metadata.aliases[rename.old]?.removeAll { $0 == rename.new || $0 == rename.old }
-                    if self.metadata.aliases[rename.old]?.isEmpty == true {
-                        self.metadata.aliases[rename.old] = nil
-                    }
-                }
+            guard let self else { return false }
+            do {
+                try self.backups.checkpoint("before undo rename")
+            } catch {
+                self.statusText = "Can't undo: \(error.localizedDescription)"
+                return false
             }
-            try? self.saveMetadata(self.metadata)
+            var stuck: [String] = []
+            for rename in renames.reversed() where !self.revertRename(old: rename.old, new: rename.new) {
+                stuck.append(rename.new)
+            }
+            do {
+                try self.saveMetadata(self.metadata)
+            } catch {
+                await self.reload()
+                self.statusText = "Names are back, but icons.meta.json could not be saved: \(error.localizedDescription)"
+                return false
+            }
             await self.reload()
+            guard stuck.isEmpty else {
+                let names = stuck.prefix(3).joined(separator: ", ") + (stuck.count > 3 ? "…" : "")
+                self.statusText = "Undone, except \(stuck.count) that could not get their old name back: \(names)"
+                return false
+            }
+            return true
         }
     }
 

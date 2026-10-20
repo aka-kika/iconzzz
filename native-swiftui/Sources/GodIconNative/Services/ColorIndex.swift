@@ -57,6 +57,9 @@ enum ColorIndex {
 
     // MARK: - Matching
 
+    /// How far apart in OKLab lightness an exact swatch search still matches.
+    static let preciseLightness = 0.18
+
     /// A score above zero means the icon matches; higher is closer.
     static func score(_ swatches: [ColorSwatch], for query: ColorQuery) -> Double {
         switch query {
@@ -86,11 +89,14 @@ enum ColorIndex {
                 let d = abs(main.L - wanted.L)
                 return d <= 0.12 ? 1 - d : 0
             }
-            // Its most vivid colour is this hue. A dark icon with a blue glyph
-            // counts as blue: the glyph is what anyone would call its colour.
+            // Its most vivid colour is this hue, about as light. A dark icon
+            // with a blue glyph counts as blue: the glyph is what anyone would
+            // call its colour. Navy and sky blue are not the same swatch.
             guard let a = accent(of: swatches) else { return 0 }
             let d = hueDistance(a.h, wanted.h)
-            return d <= 14 ? 1.01 - d / 14 : 0
+            let l = abs(a.L - wanted.L)
+            guard d <= 14, l <= Self.preciseLightness else { return 0 }
+            return 1.01 - (d / 14 + l / Self.preciseLightness) / 2
         }
     }
 

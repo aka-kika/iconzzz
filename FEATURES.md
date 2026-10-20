@@ -72,7 +72,7 @@
 - Produces a ready-to-use bundle: an Xcode `AppIcon.appiconset` (with `Contents.json`) to drop into `Assets.xcassets`, a macOS `AppIcon.iconset`, and a compiled `AppIcon.icns`.
 - Icon Composer icons also export the `.icon` document itself, `AppIcon-Dark.iconset` and `AppIcon-Dark.icns`, and all six renditions as 1024 PNGs in `Renditions/`.
 - Copies the export folder path to the clipboard so you can paste it straight into a project.
-- Once an icon is exported, the action becomes **Copy Export Path** (it won't re-export) until the icon is cropped again or renamed — keeping one current export per icon.
+- Once an icon is exported, the action becomes **Copy Export Path** (it won't re-export) until the icon is cropped again — keeping one current export per icon. A rename moves the export folder with the icon, so it stays current.
 
 ## Safety
 
@@ -93,3 +93,5 @@
 - Icon Composer: installed or not, documents folder, subject/plate split.
 - About (tab and window): the app icon, version, "Made by Kika", and symbol links to akakika.com, X and GitHub.
 - First launch creates any missing library folders; with nothing chosen yet the library goes to `~/Pictures/iconzzz`.
+- A chosen library folder that is missing (unplugged drive, moved folder) shows "Library folder not found" with Try Again and Choose Folder; nothing is created or imported there. A missing `icons.meta.json` while the gallery has icons blocks every save until the file is back.
+- What's new: the release notes show once after each update, and from Help › What's New in iconzzz.
