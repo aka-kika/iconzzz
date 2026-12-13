@@ -7,21 +7,21 @@
 - `native-swiftui/script/build_and_run.sh` - build, bundle, sign, install, launch, make the release DMG, notarize.
 - `native-swiftui/script/check-icon-json.py` (+ `vendor/`) - checks `.icon` documents against the community schema.
 - `native-swiftui/script/make_dmg_background.swift` - draws the DMG window background.
-- `native-swiftui/Resources/AppIcon.icon` - the app icon, an Icon Composer document compiled by `actool`.
+- `native-swiftui/Resources/AppIcon.png` - the app icon, one 1024 picture; the build scales it whole to the 824 body for every size.
 - `native-swiftui/Resources/dmg/` - the DMG background.
 - `native-swiftui/version.env` - the app version; the build number comes from git.
-- Root docs: `README.md`, `FEATURES.md`, `CHANGELOG.md`, `DECISIONS.md`, `LICENSE`, `llms.txt`, and `docs/` (guide, project structure, images).
+- Root docs: `README.md`, `FEATURES.md`, `CHANGELOG.md`, `LICENSE`, `llms.txt`, and `docs/` (guide, project structure, images).
 
 ## Data
 
 - `collection/` - 1024px gallery images.
 - `output/` - full generated icon sets, one folder per icon.
 - `done/` - original imported files.
-- `input/` - optional import staging folder.
+- `input/` - legacy: older imports may still point here; nothing watches it.
 - `export/` - drop-in icon-set exports, one folder per icon (`AppIcon.appiconset`, `AppIcon.iconset`, `AppIcon.icns`; Icon Composer icons add the `.icon` document, `AppIcon-Dark.iconset` and `AppIcon-Dark.icns`).
 - `icon-composer/` - `.icon` documents, one per icon handed to Icon Composer. Watched with FSEvents; a save re-renders the icon.
 - `originals/` - the uncropped picture each icon is cropped from. Hard links into `done/` for imports; a copy of the gallery image for icons from before 0.5.0, made on their first save.
-- `icons.meta.json` - library metadata (names, sources, used/active state, per-icon crop, descriptions, former names, collections).
+- `icons.meta.json` - library metadata (names, sources, used/active state, per-icon crop, descriptions, former names, collections, tags).
 - `backups/metadata/` - copies of `icons.meta.json` taken before it is overwritten.
 - `backups/renames/` - one old → new log per library naming run.
 

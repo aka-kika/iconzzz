@@ -11,7 +11,11 @@ extension IconLibraryStore {
         let wanted = items.map { item in
             (id: item.id, url: item.gridImageURL(pixels: 256, isDark: false), revision: item.imageRevision)
         }
+        let key = wanted.map { "\($0.id)\u{1F}\($0.revision)" }
+        if key == colorIndexDoneKey { return }
+        if key == colorIndexRunningKey, colorIndexTask != nil { return }
         colorIndexTask?.cancel()
+        colorIndexRunningKey = key
         colorIndexTask = Task { [weak self] in
             let profiles = await Task.detached(priority: .utility) { () -> [String: [ColorSwatch]] in
                 var cache = ColorIndex.loadCache()
@@ -48,8 +52,12 @@ extension IconLibraryStore {
                 if changed { ColorIndex.saveCache(cache) }
                 return result
             }.value
+            guard let self, !Task.isCancelled else { return }
+            self.colorIndexDoneKey = key
+            self.colorIndexRunningKey = nil
+            self.colorIndexTask = nil
             // Publishing the same profiles again would redraw every tile.
-            guard let self, !Task.isCancelled, profiles != self.colorProfiles else { return }
+            guard profiles != self.colorProfiles else { return }
             self.colorProfiles = profiles
         }
     }

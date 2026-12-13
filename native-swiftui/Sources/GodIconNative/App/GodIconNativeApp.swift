@@ -8,12 +8,16 @@ struct GodIconNativeApp: App {
     @AppStorage("gridIconSize") private var gridIconSize = IconGridMetrics.defaultSize
     @AppStorage(LookSwitcher.monoKey) private var isMono = false
     @AppStorage("showInspector") private var showInspector = true
+    @AppStorage(IconGridGuide.defaultsKey) private var showsIconGrid = false
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(store)
+                .quietScrollBars()
                 .preferredColorScheme(colorScheme)
+                .foregroundStyle(IconTheme.text)
+                .tint(IconTheme.accent)
                 // Below 980 pt the sidebar folds away, below 760 the inspector
                 // (ContentView), so the grid always keeps room.
                 .frame(minWidth: 640, minHeight: 560)
@@ -22,23 +26,36 @@ struct GodIconNativeApp: App {
                     await store.reload()
                 }
         }
+        // A real, empty unified toolbar: macOS places the traffic lights at 26, 26.
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             SidebarCommands()
-            ToolbarCommands()
             appCommands
         }
 
         Settings {
+            // One size for every tab (settings.pane 480 x 440, under the tab strip).
             SettingsView()
                 .environmentObject(store)
                 .preferredColorScheme(colorScheme)
-                .frame(width: 640, height: 600)
+                .foregroundStyle(IconTheme.text)
+                // Here the tint mostly colours text (menus, Change…): the link,
+                // since the light accent on the paper is 2.2 : 1.
+                .tint(IconTheme.link)
+                .background(WindowPaper())
+                .quietScrollBars()
+                .frame(width: 480, height: 440)
         }
 
         Window("About iconzzz", id: "about") {
             AboutView()
                 .environmentObject(store)
                 .preferredColorScheme(colorScheme)
+                .foregroundStyle(IconTheme.text)
+                // Here the tint mostly colours text (menus, Change…): the link,
+                // since the light accent on the paper is 2.2 : 1.
+                .tint(IconTheme.link)
+                .background(WindowPaper())
                 .frame(width: 480)
         }
         .windowResizability(.contentSize)
@@ -66,7 +83,7 @@ struct GodIconNativeApp: App {
         // File: New Window makes no sense for a single-library window, and the
         // empty save/print placeholders only leave stray separators behind.
         CommandGroup(replacing: .newItem) {
-            Button("Import Images…") {
+            Button("Import Images") {
                 post(.importImages)
             }
             .keyboardShortcut("i", modifiers: [.command, .shift])
@@ -76,12 +93,13 @@ struct GodIconNativeApp: App {
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
 
-            Button("New Collection with Selection") {
+            Button(newCollectionWithSelectionTitle) {
                 NotificationCenter.default.post(name: .newCollection, object: store.orderedSelectedIDs)
             }
-            .disabled(store.selectedIDs.isEmpty)
+            .keyboardShortcut("n", modifiers: [.command, .option])
+            .disabled(store.orderedSelectedIDs.isEmpty)
 
-            Button("Rename Collection…") {
+            Button("Rename Collection") {
                 post(.renameCurrentCollection)
             }
             .disabled(store.currentCollection == nil)
@@ -100,7 +118,11 @@ struct GodIconNativeApp: App {
         // in a field, and act on the icons everywhere else.
         CommandGroup(replacing: .undoRedo) {
             Button("Undo") {
-                if KeyboardRouter.isEditingTextNow {
+                // In a field with typing to take back, the field's own undo;
+                // otherwise the icons' (a click on the name at the top of the
+                // inspector leaves the cursor there, and ⌘Z then did nothing:
+                // Kika, build 132).
+                if KeyboardRouter.isEditingTextNow, KeyboardRouter.textUndoIsWanted {
                     KeyboardRouter.forward(Selector(("undo:")))
                 } else {
                     post(.undoLastAction)
@@ -109,7 +131,13 @@ struct GodIconNativeApp: App {
             .keyboardShortcut("z", modifiers: [.command])
 
             Button("Redo") {
-                KeyboardRouter.forward(Selector(("redo:")))
+                // Redo is for typing. The icons keep one step of Undo and no
+                // Redo, so outside a field it says so instead of doing nothing.
+                if KeyboardRouter.isEditingTextNow {
+                    KeyboardRouter.forward(Selector(("redo:")))
+                } else {
+                    store.statusText = "Nothing to redo. ⌘Z undoes the last change, one step."
+                }
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
         }
@@ -222,6 +250,9 @@ struct GodIconNativeApp: App {
             }
             .keyboardShortcut("l", modifiers: [.command, .option])
 
+            Toggle("Show Icon Grid", isOn: $showsIconGrid)
+                .keyboardShortcut("g", modifiers: [.command, .option])
+
             Divider()
         }
 
@@ -230,7 +261,9 @@ struct GodIconNativeApp: App {
                 post(.saveSelectedCrop)
             }
             .keyboardShortcut("s", modifiers: [.command])
-            .disabled(store.selectedItem == nil)
+            // The crop belongs to one icon; with several selected there is
+            // nothing to save (it would re-save the first and clear Undo).
+            .disabled(store.selectedItem == nil || store.selectedIDs.count > 1)
 
             Button("Reset Crop") {
                 post(.resetSelectedCrop)
@@ -243,24 +276,40 @@ struct GodIconNativeApp: App {
             }
             .disabled(!store.canStartOverFromImportedOriginal)
 
+            Button("Remove Background") {
+                post(.removeBackground)
+            }
+            .disabled(!store.canRemoveBackground)
+
+            // Hidden on a Mac that can never run Apple Intelligence.
+            if RenameSuggestionService.availability.isPossible {
             Divider()
 
-            Button(suggestNameTitle) {
+            Button(suggestNameTitle, systemImage: AppSymbol.appleIntelligence) {
                 post(.suggestSelectedName)
             }
             .keyboardShortcut("n", modifiers: [.command, .control])
             .disabled(store.selectedItem == nil || store.isSuggestingName)
 
-            Button(renameSelectedTitle) {
+            Button(renameSelectedTitle, systemImage: AppSymbol.appleIntelligence) {
                 post(.renameSelectedWithAI)
             }
             .keyboardShortcut("r", modifiers: [.command, .control])
             .disabled(store.selectedIDs.isEmpty || store.isSuggestingName || store.isNamingLibrary)
 
-            Button(store.isNamingLibrary ? "Stop Naming Library" : "Name Library with Apple Intelligence…") {
+            Button(store.isNamingLibrary ? "Stop Naming Library" : "Name Library with Apple Intelligence", systemImage: AppSymbol.appleIntelligence) {
                 post(.nameLibraryWithAI)
             }
             .disabled(!store.isNamingLibrary && !RenameSuggestionService.availability.isReady)
+
+            // Enabled whenever this Mac could run it: without Apple
+            // Intelligence on, a click says why in the window's top line.
+            Button(store.isTaggingLibrary ? "Stop Tagging Library" : "Tag Library with Apple Intelligence", systemImage: AppSymbol.appleIntelligence) {
+                // Starting asks first, with a time estimate (ContentView).
+                if store.isTaggingLibrary { store.stopLibraryTagging() } else { post(.tagLibraryWithAI) }
+            }
+            .disabled(store.isNamingLibrary)
+            }
 
             Divider()
 
@@ -272,12 +321,17 @@ struct GodIconNativeApp: App {
 
             Divider()
 
-            Button(store.selectedItem?.isUsed == true ? "Mark Active" : "Mark Used") {
-                if let item = store.selectedItem {
-                    Task { await store.toggleUsed(item) }
-                }
+            Button(store.actionItems.count > 1 ? "Add Tag to \(store.actionItems.count) Icons…" : "Add Tag…") {
+                post(.addTag)
             }
-            .disabled(store.selectedItem == nil)
+            .keyboardShortcut("t", modifiers: [.command, .option])
+            .disabled(store.actionItems.isEmpty)
+
+            Button(store.allUsed(store.actionItems) ? "Mark Active" : "Mark Used") {
+                let items = store.actionItems
+                Task { await store.setUsed(items, to: !store.allUsed(items)) }
+            }
+            .disabled(store.actionItems.isEmpty)
 
             Menu("Add to Collection") {
                 ForEach(store.collections) { collection in
@@ -287,19 +341,19 @@ struct GodIconNativeApp: App {
                     .disabled(store.selection == .collection(collection.id))
                 }
                 if !store.collections.isEmpty { Divider() }
-                Button("New Collection with Selection…") {
+                Button(newCollectionWithSelectionTitle) {
                     NotificationCenter.default.post(name: .newCollection, object: store.orderedSelectedIDs)
                 }
             }
-            .disabled(store.selectedIDs.isEmpty)
+            .disabled(store.orderedSelectedIDs.isEmpty)
 
             Divider()
 
-            Button("Export Icon Set…") {
+            Button("Export Icon Set") {
                 post(.exportSelectedIcon)
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
-            .disabled(store.selectedItem == nil)
+            .disabled(store.selectedItem == nil || store.selectedIDs.count > 1)
 
             Button("Show in Finder") {
                 post(.revealSelectedIcon)
@@ -319,13 +373,13 @@ struct GodIconNativeApp: App {
                 .disabled(store.selectedIDs.isEmpty)
             }
 
-            Button("Move to Trash") {
+            // With several selected, all of them go, after one question
+            // that says how many.
+            Button(store.actionItems.count > 1 ? "Move \(store.actionItems.count) Icons to Trash" : "Move to Trash") {
                 post(.trashSelectedIcon)
             }
             .keyboardShortcut(.delete, modifiers: store.currentCollection == nil ? [.command] : [.command, .option])
-            // One icon at a time, as in the grid's menu: with several
-            // selected it would trash only the one in the Inspector.
-            .disabled(store.selectedItem == nil || store.selectedIDs.count > 1)
+            .disabled(store.actionItems.isEmpty)
         }
 
         // No help book ships with this app; Help holds the shortcut list.
@@ -346,13 +400,18 @@ struct GodIconNativeApp: App {
     private var lookMenuTitle: String {
         let current: IconLook = isMono ? .mono : (LookSwitcher.isDarkNow ? .dark : .standard)
         let next = LookSwitcher.next(after: current, hasMono: store.selectedItem?.hasComposerDocument == true)
-        return "Switch to \(next.rawValue) (Space)"
+        return "Switch to \(next.rawValue)"
     }
 
     private var suggestNameTitle: String {
         RenameSuggestionService.availability.isReady
             ? "Suggest Name with Apple Intelligence"
             : "Suggest Name"
+    }
+
+    private var newCollectionWithSelectionTitle: String {
+        let count = store.orderedSelectedIDs.count
+        return count > 1 ? "New Collection with \(count) Icons" : "New Collection with Selection"
     }
 
     private var renameSelectedTitle: String {

@@ -17,13 +17,29 @@ extension IconLibraryStore {
         select(items[target])
     }
 
+    /// Shift-arrows: grow or shrink the range from the anchor, as in Finder.
+    func extendSelection(by offset: Int) {
+        let items = visibleItems
+        guard !items.isEmpty else { return }
+        guard let current = items.firstIndex(where: { $0.id == selectedID }) else {
+            select(items[0])
+            return
+        }
+        let target = current + offset
+        guard items.indices.contains(target) else { return }
+        select(items[target], modifiers: .shift)
+    }
+
     func selectAllVisible() {
         let items = visibleItems
         guard !items.isEmpty else { return }
+        keepsEmptySelection = false
         selectedIDs = Set(items.map(\.id))
         if selectedID == nil || !selectedIDs.contains(selectedID ?? "") {
             selectedID = items.first?.id
         }
+        selectionAnchorID = selectionAnchorID ?? selectedID
+        syncCropDraft(resetCrop: false)
     }
 
     /// ⌘C: the selected icons as PNG and as files, so they paste as a picture

@@ -1,5 +1,64 @@
 # Changelog
 
+## 2026-12-13 — 0.9.0
+
+### Added
+
+- **Search with tags.** `IconTags` under a new `tags` key in icons.meta.json (subject, style, shape from Apple Intelligence; `own`; `removed`; `looked`), moved on rename, kept through Trash and Undo. `IconSearch`: filler words out, NLTagger lemmas, weighted fields (name 3, former names and own tags 2.5, subject 2, description 1.5, style 1.2, shape 1, file words 0.75), part-of-word matches, close words at half weight (a hand table of icon words, then `NLEmbedding` neighbours at distance 0.78 or less that the library has), exact name first, all words required with a most-words fallback. With words in the search, colour only filters. File-name words are quiet tags minus a noise list.
+- **Tags** in the inspector (hers on a soft ground, AI and file-name tags as plain muted words; VoiceOver says which kind), **Add Tag…** for a selection (`Opt Cmd T`), and **Tag Library with Apple Intelligence** (untagged only, Stop, one Undo, hidden on Macs that can never run it). Tests: `SearchWithTagsTests` (her examples "calm minimal icon" and "icon with bunny", 700 icons under 0.25 s for five searches), `TagStoreTests`.
+- **Many icons at once.** Drag a box over empty grid space to select (Shift adds, Command flips; the grid scrolls near the edges); Shift-click keeps its anchor as in Finder; Shift-arrows grow the range; a click on empty space clears the selection, which stays clear until an icon is picked.
+- **Move to Trash for a whole selection:** one question that says how many, all or nothing, one `⌘Z` that brings every icon and its collection places back. The plain Delete key works too and always asks; in a collection it only removes.
+- **Drag a selection onto a collection:** a small pile with the count follows the pointer, and the collection lights up. Dropping on New Collection makes one with the icons. New Collection with Selection is `⌥⌘N`.
+- **The inspector for many icons:** four of them, the count, and only what works for all: Add to Collection, New Collection, Rename with Apple Intelligence, Mark Used or Active, Copy, Show in Finder, Move to Trash.
+- **Mark Used / Active and Show in Finder** work on the whole selection (menu, right-click, inspector).
+- **Settings › General:** Open at login, Appearance, and Show scroll bars (off: scroll bars stay hidden).
+- **`native-swiftui/script/resize-stress.sh`:** on a test Mac, launches with a narrow saved window, then walks the window across every fold line both ways, many rounds. 0.8.3 fails it at once on a 2x screen.
+- **Right-click on the inspector's preview:** Save Crop, Reset Crop, Copy, Show in Finder.
+- **Remove Background** (inspector, Icon menu, an icon's right-click menu): Photka's cutter, on this Mac, no download. The cut shows at once as a draft; Save keeps it, Undo drops it, Start Over from Imported Original always brings the old picture back.
+- **Space opens the selected icon at window size** with its sliders; Space or Esc closes, Return saves. The looks step with `⌥⌘L` (and the look symbol) instead of Space.
+- **View › Show Icon Grid** (`⌥⌘G`, also in the preview's right-click menu): Apple's icon grid over the crop, drawn by the app from measured numbers (a line every 128 of 1024, both diagonals, circles of 820, 512 and 204). Off by default.
+
+### Changed
+
+- **The large view (Space):** the icon gets the window's full height; its name, the sliders, Save and Close stand in one column beside it, all on the same edges. No hint line.
+- **The inspector's title row holds the icon's name** (or how many are selected), level with the grid's title.
+- **Drag icons out of the app** (to Finder, the Desktop, a chat): a copy of each picture lands there, named after the icon. The library does not change.
+- **The right-click menu is slimmer:** one Rename (the Apple Intelligence one stays in the inspector and the Icon menu), Export instead of Export Icon Set.
+- Spacing snapped to the Design Ops scale in About, Settings and the Shortcuts sheet.
+- **Import is instant:** new icons show at once under their file name; Apple Intelligence names them one by one afterwards, with a small Apple Intelligence mark on each tile still waiting. A name she types or gives meanwhile always wins.
+- **New app icon:** Kika's own, made in iconzzz ("Black Glass Square 2"), used whole, scaled to Apple's icon body.
+- **An icon's right-click menu is lighter:** Copy, Share (new, the system share sheet) and Used as a row of icons on top, as in Photka; then Rename; tags and collections (New Collection moved into Add to Collection); Remove Background and Icon Composer; Show in Finder, Copy Path, Export; Move to Trash alone and last. No "…" on items.
+- **The Trash question:** Return moves to Trash, Esc cancels.
+- **Copy Path says that it copied, where you clicked:** the inspector's Copy Path and Copy Export Path rows and the Settings copy buttons show a check in the accent (and "Copied") for 1.4 s (Design Ops, hover.copy.done). Menus and shortcuts keep the line under the title.
+- **Inspector preview:** no plate behind it (light mode showed it as a white frame); it takes the inspector's full width, and the inspector can be dragged to 560 pt.
+- **The window top follows the Design Ops Manual:** no title bar; the title (22 semibold) on the window buttons' row, the count on the first line under it, nothing else on that row; the look as one symbol (sun, moon, striped half circle) beside the sidebar button, a click steps to the next look; sidebar and inspector buttons fixed at 110.5 and 26 from the right. Import moved into the sidebar's plus menu with New Collection. Title-bar code from the Ops Manual app. Customize Toolbar removed with the toolbar (Icon Size and Reload stay in View).
+- **Linen & Ink,** light and dark: `IconTheme` with the manual's six colours and mixes; an `AccentColor` asset (the link blue-grey) compiled with the app icon; Save filled with the link. The grid, the previews and the colour chips sit on a neutral grey.
+- **Default Round is Apple's macOS 26 shape, 0.26** (was 0.225, the grid before macOS 26). Measured 2026-12-12 on macOS 27.0 and 27.3: the system's 1024 px icons for Notes, Reminders, Music, Maps and Calendar fit a continuous radius of 0.2600 of the 824 px body (step 0.0005, 146 px of a million off). 0.225 stays as a second stop ("macOS 15 and earlier"): two ticks under the Round slider and its right-click menu. icons.meta.json gains `roundDefault`; a file without it moves crops at 0.225 to the new default once (the old file cannot tell a hand-set 0.225 from the old default, so those move too). Tests: `RoundnessTests`.
+- **Sidebar selection in the selection mix,** focused or not, drawn by the rows as in the Ops Manual (the open view's name in the link colour, medium). The system List selection painted a clicked sidebar in the full accent.
+- **The inspector is a plain column** with a drag handle (as in reshelf), not SwiftUI's `.inspector`. The preview fits the free room, never under 160 pt; shorter windows scroll the inspector.
+- **Settings in four tabs:** General (Open at login, Appearance, Show scroll bars), Library (library folder, naming on import, folders, data), Icon Composer (now with Mono › Tinted), About. Same stored keys, with a test.
+- **Apple Intelligence controls are hidden on a Mac that can never run it** (no vision model, or not eligible): the inspector button, the many-icons row, the Icon menu items, the right-click item. Off or still downloading: greyed with the reason, as before. Settings › Library and About say why either way. `Availability.isPossible`, with a test of the three states.
+- **Dark mode: a 1 pt hairline (the manual's line mix) around each tile,** so near-black icons keep their edge on the grey ground. `IconTileView.darkHairline` turns it off.
+- **The naming button shows Apple's Apple Intelligence symbol** instead of the spark, and so do the Icon menu's naming items.
+- **The colour slider stands alone:** no "Colour" heading; its clear button sits at the end of the row. An exact colour shows as an accent ring on the knob and as "exact colour" in the subtitle.
+- **Inspector sliders line up:** one label column, tracks that start and end together, values in a steady column.
+- **Selected icons wear an accent ring** with a little air around the icon.
+- **Design Ops pass:** sidebar 220 and inspector 300 wide; sidebar rows 12.5 pt with light symbols and capital section labels; inspector rows 28 pt with even 14 pt around each line; right-click menus in one order with greyed (never hidden) items and no dots; fades 0.12 in and 0.22 out, no slide with Reduce Motion; Settings 480 × 440 for every tab; About with MADE BY KIKA and her three marks in soft squares; the shortcut card at the manual's sizes, floating over the window.
+
+### Fixed
+
+- The buttons on the top row (sidebar, look, Apple Intelligence, inspector) work again after the large view was open. Closing it left the top strip taking every click.
+- Scrolling the inspector no longer draws the preview over the icon's name.
+- The inspector follows Settings › General › Show scroll bars like the rest of the window (it always showed one).
+- ⌘Z undoes the last change also when the cursor sits in the name field (after a click on the name), and now also takes back a saved crop.
+- **Crash in a layout loop** (twice on Kika's Mac with 0.9.0): the title row's click helper added, removed and moved views in the title bar while AppKit was still laying it out, which can make AppKit ask for one more constraints pass after another until it stops the app. It now waits for the next turn of the main loop. The window's update checks run once at a time instead of once per event, and hidden title-bar glass is not hidden and watched anew every half second.
+- **Speed on a large library** (measured on an M1 with a made-up 712-icon library of Kika's library's size): a crop slider step took 234 ms of main-thread work (0.8.3: 139 ms), now 23 ms. The crop and the Name field live in their own `CropDraft`, watched by the inspector only, so a slider step or a typed letter no longer redraws the grid. The Apple Intelligence check is kept for 10 s and asked again when the app comes to the front; each grid tile's menu asked it on every redraw (a third of the main thread). Scrolling no longer writes view state on every frame (back to 0.8.3's cost), and the grid scrolls to the selected icon only when it is not already in view.
+- **No more crash when a narrow window is made wide again** on a Retina screen, and no crash at launch with a narrow saved window (0.8.3 did both: the split view's third column kept re-reading its smallest sizes until AppKit stopped the app). Proved on two Retina test Macs with a resize stress test: 0.8.3 crashes at the first step; 0.9.0 survives the narrow launch and 12 rounds (168 resizes).
+
+### Changed (earlier, unreleased)
+
+- **Cleanup (2026-10-20), nothing the app does changes:** five unused Swift members removed (`IconItem.fileName`, `IconComposerWatcher.stop()`, `LookSwitcher.monoStyle`, `sourceURL(for:)`, `Split.coverage`); the DMG background PNGs are no longer tracked (the DMG uses only `background.tiff`, and `make_dmg_background.swift` writes the PNGs each run); `docs/` brought to 0.8.3.
+
 ## 2026-10-20 — 0.8.3
 
 Fixes from the code review of 2026-10-20: all 23 findings, starting with the five ways to lose icons.
@@ -63,7 +122,7 @@ Fixes from the Argon code review of 2026-10-17, and a smaller library on disk.
 - **App ID `com.akakika.iconzzz`** (was `local.iconzzz`). macOS sees it as a new app: settings carried over once by hand, permissions asked again.
 - **MIT license.**
 - **README images** retaken on macOS 27: the real window in light and dark, and the app icon as Icon Composer renders it.
-- **Build script:** `dmg` and `notarize` no longer quit the running app, a new `bundle` mode builds without launching, and notarizing uses the `kika-notary` profile.
+- **Build script:** `dmg` and `notarize` no longer quit the running app, a new `bundle` mode builds without launching, and notarizing uses a stored notary profile.
 
 ## 2026-10-14 — 0.8.1
 

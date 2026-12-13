@@ -69,14 +69,6 @@ final class IconComposerWatcher {
         self.stream = stream
     }
 
-    func stop() {
-        guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
-        self.stream = nil
-    }
-
     /// The document a changed path belongs to: the last ".icon" folder in it.
     static func documentName(in path: String) -> String? {
         path.split(separator: "/")

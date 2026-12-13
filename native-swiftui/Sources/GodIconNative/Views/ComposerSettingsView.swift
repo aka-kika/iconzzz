@@ -35,10 +35,12 @@ struct ComposerSettingsView: View {
             } footer: {
                 Text("The subject goes on its own layer. Light mode shows your artwork unchanged; Dark and Mono get a plate they can recolour. Icons without a clear subject stay one layer.")
             }
+
+            MonoTintSection()
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .padding(.horizontal, 20)
-        .padding(.bottom, 18)
+        .padding(.bottom, 20) // space.panel, as the sides
     }
 }

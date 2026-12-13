@@ -49,10 +49,14 @@ APP_RESOURCES="$APP_CONTENTS/Resources"
 APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
 APP_ICON_NAME="AppIcon"
-# The app icon is an Icon Composer document in the repo. actool compiles it
-# into Assets.car (the Liquid Glass icon, with Dark and Tinted) plus an .icns
-# for older places that still read one.
-APP_ICON_DOCUMENT="$ROOT_DIR/Resources/AppIcon.icon"
+# The app icon is one picture: Kika's own icon, made in iconzzz (13 Dec,
+# "Black Glass Square 2"). It is used whole and as it is, only scaled to
+# Apple's 824 body; every size comes from it. To change the icon, replace
+# this one file.
+APP_ICON_PICTURE="$ROOT_DIR/Resources/AppIcon.png"
+# The accent colour (Linen & Ink's link blue-grey) goes into Assets.car,
+# so switches, list selection and focus rings take it instead of the system blue.
+APP_ASSETS="$ROOT_DIR/Resources/Assets.xcassets"
 
 # Only the modes that launch the app quit the running one first. A release
 # or a bundle for the test VM leaves the app on this Mac alone.
@@ -79,18 +83,22 @@ cp "$BUILD_BINARY" "$APP_BINARY"
 chmod +x "$APP_BINARY"
 
 build_app_icon() {
-  xcrun actool "$APP_ICON_DOCUMENT" \
+  # Assets.car holds only the accent colour now; the icon is the .icns.
+  xcrun actool "$APP_ASSETS" \
     --compile "$APP_RESOURCES" \
+    --accent-color AccentColor \
     --platform macosx \
     --minimum-deployment-target "$MIN_SYSTEM_VERSION" \
-    --app-icon "$APP_ICON_NAME" \
-    --output-partial-info-plist "$(mktemp -d)/icon-partial.plist" >/dev/null
+    --output-partial-info-plist "$(mktemp -d)/assets-partial.plist" >/dev/null
+  local iconset
+  iconset="$(mktemp -d)/$APP_ICON_NAME.iconset"
+  swift "$ROOT_DIR/script/make_app_icon.swift" --body "$APP_ICON_PICTURE" "$iconset" >/dev/null
+  iconutil -c icns "$iconset" -o "$APP_RESOURCES/$APP_ICON_NAME.icns"
   [[ -f "$APP_RESOURCES/Assets.car" && -f "$APP_RESOURCES/$APP_ICON_NAME.icns" ]] || {
-    echo "actool did not produce the app icon" >&2
+    echo "The app icon or the accent colour was not built" >&2
     exit 1
   }
 }
-
 build_app_icon
 
 # What's new: one Markdown file per version, shown once after an update.
@@ -109,8 +117,8 @@ cat >"$INFO_PLIST" <<PLIST
   <string>$BUNDLE_ID</string>
   <key>CFBundleIconFile</key>
   <string>$APP_ICON_NAME</string>
-  <key>CFBundleIconName</key>
-  <string>$APP_ICON_NAME</string>
+  <key>NSAccentColorName</key>
+  <string>AccentColor</string>
   <key>CFBundleName</key>
   <string>$APP_NAME</string>
   <key>CFBundleShortVersionString</key>
@@ -122,7 +130,7 @@ cat >"$INFO_PLIST" <<PLIST
   <key>IconzzzBuildDate</key>
   <string>$BUILD_DATE</string>
   <key>NSHumanReadableCopyright</key>
-  <string>Kika's icon library</string>
+  <string>© 2026 AKAKIKA.COM</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>

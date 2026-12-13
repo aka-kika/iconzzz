@@ -10,40 +10,10 @@ struct ColorBarView: View {
     @AppStorage("colorBarPosition") private var position = ColorIndex.neutralShare + (1 - ColorIndex.neutralShare) * 255 / 360
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("Colour")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                if case .precise(let swatch) = store.colorQuery {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color(hex: swatch.hex))
-                            .frame(width: 8, height: 8)
-                        Text("Exact")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(.quaternary))
-                    .help("Icons whose main colour is exactly this one. Drag the slider for nearby colours too.")
-                }
-                Spacer()
-                if store.colorQuery != nil {
-                    Button {
-                        store.colorQuery = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Clear the colour (Esc)")
-                    .accessibilityLabel("Clear the colour")
-                }
-            }
-            .frame(height: 16)
-
+        // No heading: the rainbow says what it is. The × sits at the end of
+        // the same row and keeps its room while hidden, so the track never
+        // moves under the pointer when a colour search starts.
+        HStack(spacing: 8) {
             GeometryReader { geo in
                 let width = geo.size.width
                 ZStack(alignment: .leading) {
@@ -54,7 +24,9 @@ struct ColorBarView: View {
                     Circle()
                         .fill(Color(nsColor: ColorIndex.color(at: knobPosition)))
                         .frame(width: 16, height: 16)
-                        .overlay(Circle().stroke(.white, lineWidth: 2))
+                        // An exact colour (from the inspector's chips) wears the
+                        // accent ring; a loose search the white one.
+                        .overlay(Circle().stroke(isExact ? IconTheme.accent : .white, lineWidth: 2))
                         .shadow(color: .black.opacity(0.35), radius: 1)
                         .opacity(store.colorQuery == nil ? 0.5 : 1)
                         .offset(x: knobPosition * width - 8)
@@ -72,13 +44,34 @@ struct ColorBarView: View {
             .frame(height: 18)
             .accessibilityElement()
             .accessibilityLabel("Colour")
-            .accessibilityValue(store.colorQuery == nil ? "Off" : "On")
+            .accessibilityValue(store.colorQuery == nil ? "Off" : (isExact ? "Exact colour" : "On"))
             .accessibilityAdjustableAction { direction in
                 position = min(0.999, max(0, position + (direction == .increment ? 0.02 : -0.02)))
                 store.colorQuery = .free(position: position)
             }
+            .help(isExact
+                  ? "Icons whose main colour is exactly this one. Drag for nearby colours too."
+                  : "Drag to show icons with this colour, closest first")
+
+            Button {
+                store.colorQuery = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .frame(width: 14)
+            .opacity(store.colorQuery == nil ? 0 : 1)
+            .disabled(store.colorQuery == nil)
+            .accessibilityHidden(store.colorQuery == nil)
+            .help("Clear the colour (Esc)")
+            .accessibilityLabel("Clear the colour")
         }
-        .help("Drag to show icons with this colour, closest first")
+    }
+
+    private var isExact: Bool {
+        if case .precise = store.colorQuery { return true }
+        return false
     }
 
     private var knobPosition: Double {

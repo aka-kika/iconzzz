@@ -1,64 +1,56 @@
 import SwiftUI
 
-struct AppearanceSettingsView: View {
-    @AppStorage("appearance") private var appearance = "system"
+/// Appearance (System, Light, Dark): a row of Settings › General.
+/// Stored under `LookSwitcher.appearanceKey` ("appearance"), as before.
+struct AppearanceRow: View {
+    @AppStorage(LookSwitcher.appearanceKey) private var appearance = "system"
+
+    var body: some View {
+        Picker("Appearance", selection: $appearance) {
+            Text("System").tag("system")
+            Text("Light").tag("light")
+            Text("Dark").tag("dark")
+        }
+        .pickerStyle(.segmented)
+    }
+}
+
+/// Mono › Tinted: the colour Icon Composer's Mono icons are previewed in.
+/// In Settings › Icon Composer (Kika, 2026-12-12). Same keys as before
+/// (monoTintChoice, monoTintValue; MonoTint keeps monoTintTag), so a choice
+/// made in 0.8 carries over.
+struct MonoTintSection: View {
     @AppStorage(MonoTint.choiceKey) private var tintChoice = MonoTint.Choice.mac.rawValue
     @AppStorage(MonoTint.customValueKey) private var tintValue = 0.62
 
     var body: some View {
-        Form {
-            Section {
-                Picker("Appearance", selection: $appearance) {
-                    Text("System").tag("system")
-                    Text("Light").tag("light")
-                    Text("Dark").tag("dark")
+        Section {
+            Picker("Tint", selection: $tintChoice) {
+                ForEach(MonoTint.Choice.allCases) { choice in
+                    Text(tintTitle(choice)).tag(choice.rawValue)
                 }
-                .pickerStyle(.segmented)
-            } footer: {
-                Text(footerText)
             }
-
-            Section {
-                Picker("Tint", selection: $tintChoice) {
-                    ForEach(MonoTint.Choice.allCases) { choice in
-                        Text(tintTitle(choice)).tag(choice.rawValue)
-                    }
+            // A value, not an action: the ink (color-60-30-10).
+            .tint(IconTheme.text)
+            if tintChoice == MonoTint.Choice.custom.rawValue {
+                LabeledContent("Colour") {
+                    TintSlider(value: $tintValue)
+                        .frame(maxWidth: 260)
                 }
-                if tintChoice == MonoTint.Choice.custom.rawValue {
-                    LabeledContent("Colour") {
-                        TintSlider(value: $tintValue)
-                            .frame(maxWidth: 260)
-                    }
-                }
-            } header: {
-                Text("Mono › Tinted")
-            } footer: {
-                Text("The colour of the Tinted look in the preview, the grid and exports. \"Same as the Mac\" follows System Settings › Appearance › Icon & widget style, so it matches your Dock.")
             }
-            .onChange(of: tintChoice) { MonoTint.refresh() }
-            .onChange(of: tintValue) { MonoTint.refresh() }
+        } header: {
+            Text("Mono › Tinted")
+        } footer: {
+            Text("The colour of the Tinted look in the preview, the grid and exports. \"Same as the Mac\" follows System Settings › Appearance › Icon & widget style, so it matches your Dock.")
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .padding(.horizontal, 20)
-        .padding(.bottom, 18)
+        .onChange(of: tintChoice) { MonoTint.refresh() }
+        .onChange(of: tintValue) { MonoTint.refresh() }
     }
 
     private func tintTitle(_ choice: MonoTint.Choice) -> String {
         guard choice == .mac else { return choice.title }
         let name = MonoTint.macTintName.map { $0 == "Other" ? "custom colour" : $0 } ?? "not set"
         return "\(choice.title) (\(name))"
-    }
-
-    private var footerText: String {
-        switch appearance {
-        case "light":
-            "Always use the light appearance."
-        case "dark":
-            "Always use the dark appearance."
-        default:
-            "Follow the current system appearance."
-        }
     }
 }
 

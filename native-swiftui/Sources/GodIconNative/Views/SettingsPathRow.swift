@@ -4,6 +4,7 @@ struct SettingsPathRow: View {
     @EnvironmentObject private var store: IconLibraryStore
     let title: String
     let url: URL
+    @State private var copied = false
 
     var body: some View {
         LabeledContent {
@@ -18,12 +19,19 @@ struct SettingsPathRow: View {
 
                 Button {
                     store.copyPath(url)
+                    // A check in the accent for 1.4 s (Design Ops, hover.copy.done).
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.4))
+                        copied = false
+                    }
                 } label: {
-                    Label("Copy Path", systemImage: "doc.on.doc")
+                    Label(copied ? "Copied" : "Copy Path", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .foregroundStyle(copied ? AnyShapeStyle(IconTheme.accent) : AnyShapeStyle(.secondary))
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
-                .help("Copy Path")
+                .help(copied ? "Copied" : "Copy Path")
 
                 Button {
                     store.reveal(url)

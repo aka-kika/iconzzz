@@ -1,7 +1,8 @@
 import AppKit
 
-/// The keys that act on the library without a menu item: Space, the arrows,
-/// Return and Escape — and ⌘?, which the system would otherwise take. None
+/// The keys that act on the library without a menu item: Space, the arrows
+/// (Shift-arrows grow the selection), Return, Delete and Escape — and ⌘?,
+/// which the system would otherwise take. None
 /// of them fire while you type in a field (the search field included), while
 /// a control that uses the key has focus, or while a sheet or alert is up.
 /// With the sidebar list focused only Space and Esc get through, so the
@@ -28,7 +29,9 @@ enum KeyboardRouter {
         }
 
         // Alerts, sheets and other windows (Settings, About) keep every key.
-        guard modifiers.isEmpty,
+        // Shift counts only on the arrows, where it grows the selection.
+        let isArrow = (123...126).contains(event.keyCode)
+        guard modifiers.isEmpty || (modifiers == .shift && isArrow),
               let window = event.window,
               window.attachedSheet == nil,
               NSApp.modalWindow == nil,
@@ -46,6 +49,18 @@ enum KeyboardRouter {
 
         guard !isEditingText(in: window) else { return event }
 
+        // The large crop editor: Space and Esc close it, Return saves. Other
+        // plain keys go to its sliders when one has focus, never to the grid
+        // hidden behind it.
+        if let store, store.isShowingLargeEditor {
+            switch event.keyCode {
+            case 49, 53: store.isShowingLargeEditor = false
+            case 36, 76: post(.saveSelectedCrop)
+            default: return window.firstResponder is NSControl ? event : nil
+            }
+            return nil
+        }
+
         // The sidebar list keeps its own arrows and Return (moving between
         // rows), so only Space and Esc reach the library from there. Other
         // controls with focus (a slider, a picker) keep every key.
@@ -55,9 +70,31 @@ enum KeyboardRouter {
             return event
         }
 
+        if modifiers == .shift {
+            let step = store?.gridColumnCount ?? 1
+            switch event.keyCode {
+            case 123: store?.extendSelection(by: -1)
+            case 124: store?.extendSelection(by: 1)
+            case 125: store?.extendSelection(by: step)
+            default: store?.extendSelection(by: -step)
+            }
+            return nil
+        }
+
         switch event.keyCode {
-        case 49: // Space — Default → Dark → Mono.
-            post(.toggleAppearance)
+        case 51, 117: // Delete, Forward Delete — as ⌘⌫, but it always asks.
+            guard let store, !store.actionItems.isEmpty else { return event }
+            if store.currentCollection != nil {
+                // In a collection it only takes icons out, as in Photos' albums.
+                store.removeSelectionFromCurrentCollection()
+            } else {
+                NotificationCenter.default.post(name: .trashSelectedIcon, object: true)
+            }
+            return nil
+        case 49: // Space — the selected icon large, to crop (Kika, 13 Dec).
+            if let store, let item = store.selectedItem, !item.hasComposerDocument, store.selectedItems.count == 1 {
+                store.isShowingLargeEditor = true
+            }
             return nil
         case 123: // ←
             store?.moveSelection(by: -1)
@@ -124,6 +161,14 @@ enum KeyboardRouter {
     static func isLibraryWindow(_ window: NSWindow) -> Bool {
         let identifier = window.identifier?.rawValue ?? ""
         return identifier != "about" && !identifier.localizedCaseInsensitiveContains("settings")
+    }
+
+    /// ⌘Z belongs to the text: in About or Settings always, in the library
+    /// window only while the field has typing to take back.
+    static var textUndoIsWanted: Bool {
+        guard let window = NSApp.keyWindow else { return false }
+        guard isLibraryWindow(window) else { return true }
+        return window.firstResponder?.undoManager?.canUndo == true
     }
 
     /// Hands a standard action (copy:, paste:…) to whatever has focus.

@@ -4,15 +4,19 @@ struct IconTileView: View {
     let item: IconItem
     let isSelected: Bool
     let size: CGFloat
+    /// Still waiting for its Apple Intelligence name, just after an import.
+    var isNaming = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @AppStorage(LookSwitcher.monoKey) private var isMono = false
     @AppStorage(LookSwitcher.monoStyleKey) private var monoStyleRaw = MonoStyle.tinted.rawValue
     @AppStorage(MonoTint.tagKey) private var tintTag = ""
     @State private var monoURL: URL?
+    /// The dark-mode hairline; false turns it off (coordinator review, 2026-12-12).
+    static let darkHairline = true
 
     var body: some View {
-        let cornerRadius = max(14, size * CropSettings.appleHIGRoundness)
+        let cornerRadius = max(14, size * CropSettings.appleRoundness)
         // An Icon Composer render already carries its own shape in the alpha,
         // so clipping it again would shave the corners.
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -29,11 +33,37 @@ struct IconTileView: View {
             .frame(width: size, height: size)
             .clipShape(item.hasComposerDocument ? AnyShape(Rectangle()) : AnyShape(shape))
             .opacity(item.isUsed ? 0.45 : 1)
+            .shadow(color: .black.opacity(0.08), radius: size * 0.05, y: size * 0.04)
+            // In dark mode a near-black icon lost its edge on the grey ground
+            // (the shadow does nothing there): the manual's line mix as a
+            // 1 pt hairline, dark only.
             .overlay {
-                shape
-                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: max(2, size * 0.028))
+                if isDark && Self.darkHairline && !item.hasComposerDocument {
+                    shape.strokeBorder(IconTheme.line, lineWidth: 1)
+                }
             }
-            .shadow(color: .black.opacity(isSelected ? 0.18 : 0.08), radius: isSelected ? size * 0.12 : size * 0.05, y: size * 0.04)
+            // Selected: an accent ring with a little air between it and the
+            // icon, so it reads on dark and light icons alike.
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous)
+                        .stroke(IconTheme.accent, lineWidth: 2)
+                        .padding(-3)
+                }
+            }
+            // A quiet sign while the name is still coming: the Apple
+            // Intelligence symbol, small, in a corner. No motion.
+            .overlay(alignment: .bottomTrailing) {
+                if isNaming {
+                    Image(systemName: AppSymbol.appleIntelligence)
+                        .font(.system(size: max(9, size * 0.1), weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                        .background(.regularMaterial, in: Circle())
+                        .offset(x: 4, y: 4)
+                        .help("Naming with Apple Intelligence")
+                }
+            }
             .task(id: "\(item.id)|\(item.imageRevision)|\(isMono)|\(monoStyleRaw)|\(isDark)|\(tintTag)") {
                 await loadMono(isDark: isDark)
             }
@@ -46,7 +76,7 @@ struct IconTileView: View {
 
     /// What the picture alone does not say: used, or edited in Icon Composer.
     private var accessibilityValue: String {
-        [item.isUsed ? "Used" : nil, item.hasComposerDocument ? "Icon Composer" : nil]
+        [isNaming ? "Naming" : nil, item.isUsed ? "Used" : nil, item.hasComposerDocument ? "Icon Composer" : nil]
             .compactMap { $0 }
             .joined(separator: ", ")
     }

@@ -15,61 +15,55 @@ struct AboutView: View {
         VStack(spacing: 0) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
-                .frame(width: 112, height: 112)
+                .frame(width: 96, height: 96)
                 .accessibilityHidden(true)
 
             Text("iconzzz")
-                .font(.system(size: 26, weight: .semibold))
-                .padding(.top, 6)
+                .font(.system(size: 20, weight: .semibold))
+                .padding(.top, 8)
             Text(versionText)
-                .font(.callout)
+                .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .padding(.top, 2)
 
-            Text("Crop, name and keep every app icon you make — in Default, Dark and Mono.")
-                .font(.body)
+            Text("Crop, name and keep every app icon you make.")
+                .font(.system(size: 12.5))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 380)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 14)
 
-            VStack(spacing: 8) {
-                Text("Made by Kika")
-                    .font(.callout.weight(.medium))
-                HStack(spacing: 18) {
+            // about.credit, then her three marks: 18 pt in 40 pt squares,
+            // radius 10, 12 apart.
+            VStack(spacing: 10) {
+                Text("MADE BY KIKA")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
                     ForEach(Self.links, id: \.title) { link in
-                        Link(destination: URL(string: link.url)!) {
-                            link.image.view
-                                .frame(width: 18, height: 18)
-                                .foregroundStyle(.secondary)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(link.title)
-                        .accessibilityLabel(link.title)
+                        SocialSquare(title: link.title, url: link.url, glyph: link.image)
                     }
                 }
-                .padding(.top, 4)
             }
-            .padding(.top, 22)
+            .padding(.top, 20) // space.panel
 
             Divider()
                 .frame(maxWidth: 380)
-                .padding(.vertical, 18)
+                .padding(.vertical, 14) // inspector.divider over and under
 
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 3) {
                 statusRow("Library", "\(store.items.count.formatted()) icons")
                 statusRow("Apple Intelligence", RenameSuggestionService.availability.explanation ?? "Ready")
                 statusRow("Icon Composer", IconComposerService.isAvailable ? "Found" : "Not installed")
             }
-            .font(.caption)
+            .font(.system(size: 11))
 
-            Text("© 2026 Kika")
-                .font(.caption2)
+            Text("© 2026 AKAKIKA.COM")
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.tertiary)
-                .padding(.top, 16)
+                .padding(.top, 14)
         }
         .padding(28)
         .frame(maxWidth: .infinity)
@@ -90,6 +84,35 @@ struct AboutView: View {
         let version = info["CFBundleShortVersionString"] as? String ?? "dev"
         let build = info["CFBundleVersion"] as? String
         return build.map { "Version \(version) (\($0))" } ?? "Version \(version)"
+    }
+}
+
+/// One of her links: the mark in a soft square that brightens under the
+/// pointer (hover.square: 0.085 at rest, 0.13 on; the mark muted, then ink).
+private struct SocialSquare: View {
+    let title: String
+    let url: String
+    let glyph: LinkGlyph
+    @State private var isHovering = false
+
+    var body: some View {
+        Link(destination: URL(string: url)!) {
+            glyph.view
+                .frame(width: 18, height: 18)
+                .foregroundStyle(isHovering ? Color.primary : Color.secondary)
+                .frame(width: 40, height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(isHovering ? 0.13 : 0.085))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .onHover { inside in
+            withAnimation(.easeOut(duration: inside ? 0.12 : 0.22)) { isHovering = inside }
+        }
     }
 }
 

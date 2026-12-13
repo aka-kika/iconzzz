@@ -2,7 +2,7 @@ import AppKit
 
 /// The colour of Mono › Tinted. By default it follows the Mac — System
 /// Settings › Appearance › Icon & widget style › Tinted — so the preview
-/// matches the Dock. Settings › Library can pin Graphite or a colour instead.
+/// matches the Dock. Settings › Icon Composer can pin Graphite or a colour instead.
 ///
 /// `ictool` takes the tint as `--tint-color` 0…1 around its own colour wheel
 /// plus `--tint-strength`; it cannot make grey (strength 0 still leaves some

@@ -44,10 +44,6 @@ enum LookSwitcher {
 
     static var isMono: Bool { defaults.bool(forKey: monoKey) }
 
-    static var monoStyle: MonoStyle {
-        MonoStyle(rawValue: defaults.string(forKey: monoStyleKey) ?? "") ?? .tinted
-    }
-
     static func current(isDark: Bool) -> IconLook {
         isMono ? .mono : (isDark ? .dark : .standard)
     }

@@ -12,6 +12,7 @@ struct CropStageView: View {
     @GestureState private var dragTranslation: CGSize = .zero
     @State private var isHovering = false
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(IconGridGuide.defaultsKey) private var showsIconGrid = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -69,8 +70,12 @@ struct CropStageView: View {
                 .scaleEffect(crop.zoom)
                 .offset(displayOffset)
 
-            CenterGuideView()
-                .opacity(guideVisible ? 1 : 0)
+            if showsIconGrid {
+                IconGridGuide()
+            } else {
+                CenterGuideView()
+                    .opacity(guideVisible ? 1 : 0)
+            }
         }
         .frame(width: length, height: length)
         .clipShape(shape)

@@ -114,6 +114,7 @@ extension IconLibraryStore {
         metadata.used[newID] = metadata.used.removeValue(forKey: id)
         metadata.crops[newID] = metadata.crops.removeValue(forKey: id)
         metadata.descriptions[newID] = metadata.descriptions.removeValue(forKey: id)
+        metadata.tags[newID] = metadata.tags.removeValue(forKey: id)
 
         var aliases = metadata.aliases.removeValue(forKey: id) ?? []
         if keepAlias, !aliases.contains(formerName) {
@@ -292,6 +293,53 @@ extension IconLibraryStore {
         }
     }
 
+    // MARK: - Just imported
+
+    /// Names newly imported icons from their artwork, one at a time, after
+    /// they are already in the grid. Each rename is saved at once, so a quit
+    /// leaves every icon whole under one name or the other. Her own name
+    /// always wins: an icon renamed, trashed, or whose Name field she is
+    /// typing in is left as it is.
+    func nameImportedIcons(_ ids: [String]) {
+        importNamingQueue += ids.filter { !namingIDs.contains($0) }
+        namingIDs.formUnion(ids)
+        guard importNamingTask == nil else { return }
+        importNamingTask = Task { [weak self] in
+            await self?.runImportNaming()
+            self?.importNamingTask = nil
+        }
+    }
+
+    private func runImportNaming() async {
+        let service = RenameSuggestionService()
+        var renamed = 0
+        while !importNamingQueue.isEmpty {
+            let id = importNamingQueue.removeFirst()
+            defer { namingIDs.remove(id) }
+            if Task.isCancelled { continue }
+            let imageURL = collectionURL.appendingPathComponent("\(id)_1024.png")
+            guard items.contains(where: { $0.id == id }),
+                  let suggestion = await service.suggestedName(forImageAt: imageURL) else { continue }
+            // Looked at again after the slow part: she may have renamed,
+            // trashed or started typing a name meanwhile.
+            guard let item = items.first(where: { $0.id == id }) else { continue }
+            if selectedID == id, cropDraftName != item.displayName { continue }
+            metadata.descriptions[id] = suggestion
+            do {
+                if try renameAndSave(id, to: suggestion) != id {
+                    renamed += 1
+                    await reload()
+                }
+            } catch {
+                // Moves roll back on failure; the icon keeps its file name.
+            }
+        }
+        try? saveMetadata(metadata)
+        if renamed > 0 {
+            statusText = renamed == 1 ? "Named 1 new icon" : "Named \(renamed) new icons"
+        }
+    }
+
     // MARK: - The whole library
 
     var isNamingLibrary: Bool { libraryNamingTask != nil }
@@ -319,7 +367,7 @@ extension IconLibraryStore {
     /// description. Stoppable, and resumable — descriptions already made are
     /// not asked for again.
     func startLibraryNaming() {
-        guard libraryNamingTask == nil else { return }
+        guard libraryNamingTask == nil, libraryTaggingTask == nil else { return }
         if let reason = RenameSuggestionService.availability.explanation {
             statusText = reason
             return
@@ -346,6 +394,7 @@ extension IconLibraryStore {
     }
 
     private func runLibraryNaming() async {
+        let undoMark = undoGeneration
         let service = RenameSuggestionService()
         let queue = items.map { (id: $0.id, renamable: isRenamableByLibraryRun($0)) }
         let startedAt = Date()
@@ -419,7 +468,9 @@ extension IconLibraryStore {
         }
         writeRenameLog(renames, startedAt: startedAt)
         await reload()
-        registerRenameUndo(renames)
+        // A change she made during the run keeps its ⌘Z (see Tag Library).
+        let undoKept = undoGeneration == undoMark
+        if undoKept { registerRenameUndo(renames) }
 
         let processed = libraryNaming?.done ?? 0
         if let saveFailure {
@@ -430,6 +481,9 @@ extension IconLibraryStore {
             statusText = "Library named — \(renames.count) renamed, \(failed) Apple Intelligence could not describe"
         } else {
             statusText = "Library named — \(renames.count) renamed, the rest kept their names"
+        }
+        if !undoKept && !renames.isEmpty {
+            statusText += ". ⌘Z still undoes your last change; the rename log has the old names."
         }
     }
 

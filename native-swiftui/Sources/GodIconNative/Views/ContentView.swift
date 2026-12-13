@@ -1,15 +1,22 @@
 import SwiftUI
 
-/// The system frame around the icons: a sidebar (library, collections,
-/// colour), the grid, a hideable inspector, and a customizable toolbar.
+/// The window: a sidebar (library, collections, colour), the grid under its
+/// title row, and a hideable inspector. No title bar: the title, the count,
+/// Import, the look switch and the two panel buttons sit on the traffic
+/// lights' row, as in Kika's Ops Manual and reshelf.
 struct ContentView: View {
     @EnvironmentObject private var store: IconLibraryStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @State private var isConfirmingLibraryNaming = false
     @State private var namingPlan: LibraryNamingPlan?
+    /// Icons the Tag Library question is about; non-nil while it shows.
+    @State private var tagLibraryCount: Int?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @AppStorage("showInspector") private var showInspector = true
+    /// The inspector's width, dragged at its left edge (260 to 560).
+    @AppStorage("inspectorWidth") private var inspectorWidth = 300.0
+    @State private var isResizingInspector = false
     @AppStorage(LookSwitcher.monoKey) private var isMono = false
     @AppStorage("gridIconSize") private var gridIconSize = IconGridMetrics.defaultSize
     @FocusState private var isSearchFocused: Bool
@@ -19,6 +26,8 @@ struct ContentView: View {
     @State private var isNamingNewCollection = false
     @State private var newCollectionIDs: [String] = []
     @State private var newCollectionName = ""
+    /// Icons waiting for a tag from Add Tag….
+    @State private var tagIDs: [String] = []
     /// Set when a narrow window folded the sidebar or inspector away, so
     /// widening it brings them back — but never undoes a choice you made.
     @State private var sidebarFoldedByWidth = false
@@ -36,6 +45,7 @@ struct ContentView: View {
 
     var body: some View {
         handlingCommands(library)
+            .modifier(TagLibraryQuestion(count: $tagLibraryCount))
             .alert("Name the library with Apple Intelligence?", isPresented: $isConfirmingLibraryNaming, presenting: namingPlan) { _ in
                 Button("Name Library") { store.startLibraryNaming() }
                 Button("Cancel", role: .cancel) { }
@@ -61,6 +71,7 @@ struct ContentView: View {
                 }
                 Button("Cancel", role: .cancel) { }
             }
+            .modifier(AddTagPrompt(ids: $tagIDs))
             // The library folder from Settings is gone: an unplugged drive or a
             // moved folder. Nothing is set up in its place.
             .alert("Library folder not found", isPresented: $store.isShowingMissingLibrary) {
@@ -70,17 +81,15 @@ struct ContentView: View {
             } message: {
                 Text("iconzzz can't find the library at \(store.rootURL.path). If it is on a drive, connect it and try again. Nothing was changed.")
             }
-            .confirmationDialog(
-                store.trashConfirmationTitle,
-                isPresented: Binding(get: { store.trashCandidate != nil }, set: { if !$0 { store.trashCandidate = nil } }),
-                presenting: store.trashCandidate
-            ) { item in
-                Button("Move to Trash", role: .destructive) { Task { await store.moveIconToTrash(item) } }
-                Button("Cancel", role: .cancel) { }
-            } message: { _ in
-                Text("Its sizes, export and original go with it. ⌘Z puts it back until your next change; after that it is in the Finder Trash.")
+            // On views of their own, so "Do not ask again" stays on the trash
+            // question and never shows in the other alerts.
+            .background {
+                Color.clear
+                    .trashQuestion(store: store, isShown: !store.trashQuestionAlwaysAsks)
+                    .dialogSuppressionToggle(isSuppressed: trashQuestionSuppressed)
+                Color.clear
+                    .trashQuestion(store: store, isShown: store.trashQuestionAlwaysAsks)
             }
-            .dialogSuppressionToggle(isSuppressed: trashQuestionSuppressed)
             // A damaged or missing icons.meta.json, with a backup to stand in.
             .alert(
                 store.restoreOffer?.title ?? "",
@@ -112,19 +121,26 @@ struct ContentView: View {
                 }
             }
             .overlay {
+                if store.isShowingLargeEditor {
+                    LargeCropEditor(draft: store.draft)
+                        .transition(.opacity)
+                }
+            }
+            .animation(panelAnimation, value: store.isShowingLargeEditor)
+            .overlay {
                 if store.isShowingShortcuts {
                     ShortcutsOverlay()
                         .transition(.opacity)
                 }
             }
-            .animation(.easeOut(duration: 0.15), value: store.isShowingShortcuts)
+            .animation(.easeOut(duration: store.isShowingShortcuts ? 0.12 : 0.22), value: store.isShowingShortcuts)
             // What the app just did shows in the subtitle for a few seconds,
             // then the subtitle goes back to the count.
             .task(id: store.statusText) {
                 let shown = store.statusText
                 guard !shown.isEmpty else { return }
                 try? await Task.sleep(for: .seconds(5))
-                if store.statusText == shown, store.libraryNaming == nil, !Self.isProblem(shown) {
+                if store.statusText == shown, store.libraryNaming == nil, store.libraryTagging == nil, !Self.isProblem(shown) {
                     store.statusText = ""
                 }
             }
@@ -140,6 +156,10 @@ struct ContentView: View {
                 // prompt was still pending), retry once the app is active again.
                 if phase == .active, store.items.isEmpty {
                     Task { await store.reload() }
+                } else if phase == .active {
+                    // A file restored, synced or edited while the app was in
+                    // the back is read in before anything can be saved over it.
+                    Task { await store.reloadIfChangedOutside() }
                 }
             }
     }
@@ -147,77 +167,116 @@ struct ContentView: View {
     private var library: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             LibrarySidebar(renaming: $renaming)
-                .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 280)
+                // The window's own toggle stands at 110.5 (below), not the system's.
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 320)
+                // Linen & Ink's sidebar: the ink over the paper at 0.04.
+                .background(IconTheme.sidebar.ignoresSafeArea())
+                .scrollContentBackground(.hidden)
         } detail: {
-            IconGridView()
-                .navigationTitle(title)
-                .navigationSubtitle(subtitle)
-                .toolbar(id: "library") { toolbar }
-                .inspector(isPresented: Binding(get: { inspectorShown }, set: { shown in
-                    showInspector = shown
-                    inspectorFolded = false
-                })) {
-                    InspectorView()
-                        .inspectorColumnWidth(min: 280, ideal: 320, max: 400)
-                }
+            detailColumns
         }
-        // In the sidebar, not the toolbar: a search field in a customizable
-        // toolbar crashes AppKit when Customize Toolbar opens (seen in Pallet).
-        .searchable(text: $store.searchText, placement: .sidebar, prompt: "Name or what it shows")
+        .navigationTitle(title)
+        // In the sidebar: a search field in the title row would fold away with it.
+        .searchable(text: $store.searchText, placement: .sidebar, prompt: "Name, tag or what it shows")
         .searchFocused($isSearchFocused)
+        .background(MainWindowChromeConfigurator())
+        .overlay { windowToggles }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { fold(toWidth: $0) }
     }
 
-    // MARK: - Toolbar
+    /// The grid and, beside it, the inspector as a plain column with its own
+    /// drag handle, as in reshelf. Not SwiftUI's `.inspector`: that makes the
+    /// inspector a split-view column too, and on a Retina screen AppKit's split
+    /// view then kept re-reading the columns' smallest sizes until it stopped
+    /// the app ("more Update Constraints in Window passes than there are
+    /// views"): at launch with a window under about 980 pt, and when a narrow
+    /// window was made wide again. The split view now holds only the sidebar.
+    private var detailColumns: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                gridHeader
+                IconGridView()
+            }
+            // 200 + 120 + 8 + 260 stays under the window's 640 minimum.
+            .frame(minWidth: 120, maxWidth: .infinity, maxHeight: .infinity)
+            // Icons never sit on the warm paper: a plain neutral grey, so their
+            // own colours are not tinted.
+            .background(IconTheme.iconGround.ignoresSafeArea())
 
-    /// Right-click the toolbar (or View › Customize Toolbar) to add, remove or
-    /// move items. No search field in here — see `library`.
-    @ToolbarContentBuilder
-    private var toolbar: some CustomizableToolbarContent {
-        ToolbarItem(id: "import", placement: .primaryAction) {
-            Button("Import Images", systemImage: "plus") {
-                NotificationCenter.default.post(name: .importImages, object: nil)
-            }
-            .help("Import images (⇧⌘I) — or drop or paste them on the grid")
-        }
-        ToolbarItem(id: "look", placement: .primaryAction) {
-            Picker("Look", selection: lookBinding) {
-                ForEach(IconLook.allCases) { look in
-                    Text(look.rawValue).tag(look)
-                }
-            }
-            .pickerStyle(.segmented)
-            .fixedSize()
-            .help("Default, Dark or Mono for every icon (Space steps through them)")
-        }
-        ToolbarItem(id: "gridSize", placement: .primaryAction) {
-            ControlGroup {
-                Button("Smaller Icons", systemImage: "minus.magnifyingglass") {
-                    gridIconSize = max(IconGridMetrics.minimumSize, gridIconSize - IconGridMetrics.sizeStep)
-                }
-                .help("Make icons smaller (⌘-)")
-                Button("Larger Icons", systemImage: "plus.magnifyingglass") {
-                    gridIconSize = min(IconGridMetrics.maximumSize, gridIconSize + IconGridMetrics.sizeStep)
-                }
-                .help("Make icons larger (⌘+)")
-            } label: {
-                Label("Icon Size", systemImage: "square.grid.3x3")
+            if inspectorShown {
+                ResizeDivider(
+                    width: Binding(get: { CGFloat(inspectorWidth) }, set: { inspectorWidth = Double($0) }),
+                    isDragging: $isResizingInspector,
+                    minWidth: 260,
+                    // Up to 560 for a big preview, for exact cropping (Kika, 13 Dec).
+                    maxWidth: 560
+                )
+                .frame(width: 8)
+                .frame(maxHeight: .infinity)
+                .accessibilityLabel("Inspector width")
+                // From the window's top: its title row holds the icon's name,
+                // level with the grid's title.
+                InspectorView(draft: store.draft)
+                    .frame(width: shownInspectorWidth)
+                    .frame(maxHeight: .infinity)
+                    .clipped()
+                    .transition(.move(edge: .trailing))
             }
         }
-        .defaultCustomization(.hidden)
-        ToolbarItem(id: "reload", placement: .primaryAction) {
-            Button("Reload Library", systemImage: "arrow.clockwise") {
-                Task { await store.reload() }
-            }
-            .help("Reload the library (⌘R)")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .titleBarColumn()
+    }
+
+    /// The dragged width, but never so wide that the grid gets less than its
+    /// 120 pt (the sidebar counted at its widest, 320).
+    private var shownInspectorWidth: CGFloat {
+        let room = lastWidth - (sidebarShown ? 320 : 0) - 120 - 8
+        return max(260, min(CGFloat(inspectorWidth), lastWidth > 0 ? room : 560))
+    }
+
+    // MARK: - Window top
+
+    private var sidebarShown: Bool { columnVisibility != .detailOnly }
+
+    /// The grid's title row: the title and the count under it, nothing else
+    /// (Kika, 13 Dec): Import moved to the sidebar's plus menu, the look to a
+    /// symbol beside the sidebar toggle.
+    private var gridHeader: some View {
+        ColumnHeader(
+            title: title,
+            subtitle: subtitle,
+            leadingInset: sidebarShown ? IconChrome.columnPadding : IconChrome.headerInsetWithoutSidebar,
+            trailingInset: inspectorShown ? IconChrome.columnPadding - 4 : IconChrome.inspectorToggleRoom + IconChrome.columnPadding
+        ) {
+            EmptyView()
         }
-        .defaultCustomization(.hidden)
-        ToolbarItem(id: "inspector", placement: .primaryAction) {
-            Button(inspectorShown ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.trailing") {
+    }
+
+    /// The sidebar and inspector buttons belong to the window, not a column:
+    /// on the traffic lights' line, so they stay put when their panel closes
+    /// (Design Ops Manual, Sidebar and Inspector).
+    private var windowToggles: some View {
+        GeometryReader { geometry in
+            ChromeButton(systemImage: "sidebar.left", label: sidebarShown ? "Hide Sidebar" : "Show Sidebar", help: "Show or hide the sidebar (⌃⌘S)") {
+                toggleSidebar()
+            }
+            .position(IconChrome.sidebarToggleCenter)
+            LookButton(look: lookBinding, hasMono: store.selectedItem?.hasComposerDocument == true)
+                .position(IconChrome.lookButtonCenter)
+            ChromeButton(systemImage: "sidebar.right", label: inspectorShown ? "Hide Inspector" : "Show Inspector", help: "Show or hide the inspector (⌥⌘I)") {
                 toggleInspector()
             }
-            .help(inspectorShown ? "Hide the inspector (⌥⌘I)" : "Show the inspector (⌥⌘I)")
+            .position(x: geometry.size.width - IconChrome.inspectorToggleFromRight, y: IconChrome.sidebarToggleCenter.y)
         }
+        .ignoresSafeArea()
+    }
+
+    private func toggleSidebar() {
+        withAnimation(panelAnimation) {
+            columnVisibility = sidebarShown ? .detailOnly : .all
+        }
+        sidebarFoldedByWidth = false
     }
 
     private var lookBinding: Binding<IconLook> {
@@ -250,6 +309,9 @@ struct ContentView: View {
         if let progress = store.libraryNaming {
             return "Naming \(progress.done) of \(progress.total)"
         }
+        if let progress = store.libraryTagging {
+            return "Tagging \(progress.done) of \(progress.total)"
+        }
         if !store.statusText.isEmpty {
             return store.statusText
         }
@@ -262,7 +324,9 @@ struct ContentView: View {
         if !store.searchText.isEmpty {
             text += " matching \u{201C}\(store.searchText)\u{201D}"
         }
-        if store.colorQuery != nil {
+        if case .precise = store.colorQuery {
+            text += " · exact colour"
+        } else if store.colorQuery != nil {
             text += " · by colour"
         }
         if store.selectedIDs.count > 1 {
@@ -296,8 +360,14 @@ struct ContentView: View {
         }
     }
 
+    /// The panel's slide (`motion.panel` 0.2); with Reduce Motion on it
+    /// changes at once.
+    private var panelAnimation: Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.2)
+    }
+
     private func showInspectorNow() {
-        withAnimation(.easeOut(duration: 0.2)) {
+        withAnimation(panelAnimation) {
             showInspector = true
             inspectorFolded = false
         }
@@ -305,7 +375,7 @@ struct ContentView: View {
 
     private func toggleInspector() {
         if inspectorShown {
-            withAnimation(.easeOut(duration: 0.2)) { showInspector = false }
+            withAnimation(panelAnimation) { showInspector = false }
         } else {
             showInspectorNow()
         }
@@ -316,8 +386,11 @@ struct ContentView: View {
     /// Menu commands arrive as notifications; each is handled here.
     private func handlingCommands(_ content: some View) -> some View {
         handlingIconCommands(content)
+        .onReceive(NotificationCenter.default.publisher(for: .addTag)) { note in
+            tagIDs = (note.object as? [String]) ?? store.actionItems.map(\.id)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .revealSelectedIcon)) { _ in
-            if let item = store.selectedItem { store.reveal(item) }
+            store.reveal(store.actionItems)
         }
         .onReceive(NotificationCenter.default.publisher(for: .copySelectedIconPath)) { _ in
             if let item = store.selectedItem { store.copyPath(item) }
@@ -336,6 +409,9 @@ struct ContentView: View {
                 hasMono: store.selectedItem?.hasComposerDocument == true
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: .removeBackground)) { _ in
+            Task { await store.removeBackgroundFromSelected() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .undoLastAction)) { _ in
             Task { await store.undo() }
         }
@@ -345,6 +421,15 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .renameSelectedWithAI)) { _ in
             Task { await store.renameSelectedWithAI() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .tagLibraryWithAI)) { _ in
+            if store.isTaggingLibrary {
+                store.stopLibraryTagging()
+            } else if store.canAskToTagLibrary {
+                tagLibraryCount = store.untaggedCount
+            } else {
+                store.startLibraryTagging() // says why it cannot run
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .nameLibraryWithAI)) { _ in
             if store.isNamingLibrary {
                 store.stopLibraryNaming()
@@ -353,10 +438,9 @@ struct ContentView: View {
                 isConfirmingLibraryNaming = true
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .trashSelectedIcon)) { _ in
-            if let item = store.selectedItem, store.selectedIDs.count <= 1 {
-                store.requestTrash(item)
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .trashSelectedIcon)) { note in
+            // The plain Delete key sends `true`: it always asks first.
+            store.requestTrash(store.actionItems, alwaysAsk: note.object as? Bool ?? false)
         }
         .onReceive(NotificationCenter.default.publisher(for: .showShortcuts)) { _ in
             store.isShowingShortcuts.toggle()
@@ -368,13 +452,16 @@ struct ContentView: View {
             if let item = store.selectedItem { store.copyColors(of: item) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in
-            // The search field lives in the sidebar, so a folded sidebar opens first.
-            if columnVisibility == .detailOnly {
+            // The search field lives in the sidebar, so a folded sidebar opens
+            // first, and focus waits until the field has slid in (read before
+            // opening: after it the visibility already says .all).
+            let wasFolded = columnVisibility == .detailOnly
+            if wasFolded {
                 withAnimation { columnVisibility = .all }
                 sidebarFoldedByWidth = false
             }
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(columnVisibility == .all ? 0 : 250))
+                try? await Task.sleep(for: .milliseconds(wasFolded ? 250 : 0))
                 isSearchFocused = true
             }
         }
@@ -385,7 +472,7 @@ struct ContentView: View {
     private func handlingIconCommands(_ content: some View) -> some View {
         content
         .onReceive(NotificationCenter.default.publisher(for: .saveSelectedCrop)) { _ in
-            guard store.selectedItem != nil else { return }
+            guard store.selectedItem != nil, store.selectedIDs.count <= 1 else { return }
             if inspectorShown {
                 NotificationCenter.default.post(name: .inspectorSave, object: nil)
             } else {
@@ -445,5 +532,79 @@ struct ContentView: View {
 
         \(time). You can keep working, stop it from the Icon menu, and ⌘Z puts every name back. Old names stay searchable.
         """
+    }
+}
+
+/// "Tag the library with Apple Intelligence?": how many, what stays, how
+/// long. Asked before a run that can take an hour, as Name Library asks.
+private struct TagLibraryQuestion: ViewModifier {
+    @EnvironmentObject private var store: IconLibraryStore
+    @Binding var count: Int?
+
+    func body(content: Content) -> some View {
+        content.alert(
+            "Tag the library with Apple Intelligence?",
+            isPresented: Binding(get: { count != nil }, set: { if !$0 { count = nil } }),
+            presenting: count
+        ) { _ in
+            Button("Tag Library") { store.startLibraryTagging() }
+            Button("Cancel", role: .cancel) {}
+        } message: { count in
+            Text("""
+            \(count == 1 ? "1 icon has" : "\(count) icons have") no tags from Apple Intelligence yet. Each gets words for what it shows, its mood or style, and its shape. Your own tags, and the ones you took off, stay as they are.
+
+            \(IconLibraryStore.taggingEstimate(for: count)), about 5 seconds an icon. You can keep working, stop it from the Icon menu and run it again to carry on, and ⌘Z takes the run's tags off.
+            """)
+        }
+    }
+}
+
+private extension View {
+    /// "Move to the Trash?" for one icon or many.
+    func trashQuestion(store: IconLibraryStore, isShown: Bool) -> some View {
+        confirmationDialog(
+            store.trashConfirmationTitle,
+            isPresented: Binding(
+                get: { isShown && !store.trashCandidates.isEmpty },
+                set: { if !$0 { store.trashCandidates = [] } }
+            ),
+            presenting: store.trashCandidates
+        ) { items in
+            // Return confirms, Esc cancels (Kika, 13 Dec): a destructive
+            // button is not the default on its own. It is the Trash, so
+            // ⌘Z or Put Back brings the icons back.
+            Button(items.count == 1 ? "Move to Trash" : "Move \(items.count) Icons to Trash", role: .destructive) {
+                Task { await store.moveIconsToTrash(items) }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) { }
+                .keyboardShortcut(.cancelAction)
+        } message: { _ in
+            Text(store.trashConfirmationMessage)
+        }
+    }
+}
+
+
+/// Add Tag… for one icon or a selection: asks for the tag, adds it to all.
+private struct AddTagPrompt: ViewModifier {
+    @EnvironmentObject private var store: IconLibraryStore
+    @Binding var ids: [String]
+    @State private var text = ""
+
+    func body(content: Content) -> some View {
+        content.alert(
+            ids.count > 1 ? "Add a Tag to \(ids.count) Icons" : "Add a Tag",
+            isPresented: Binding(get: { !ids.isEmpty }, set: { if !$0 { ids = [] } })
+        ) {
+            TextField("Tag", text: $text)
+            Button("Add") {
+                store.addTag(text, to: ids)
+                text = ""
+            }
+            Button("Cancel", role: .cancel) { text = "" }
+        } message: {
+            Text("Commas add several. Search finds the icons by it.")
+        }
     }
 }

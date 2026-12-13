@@ -12,7 +12,7 @@ struct CenterGuideView: View {
             .stroke(.primary.opacity(0.14), lineWidth: 1)
 
             Circle()
-                .fill(Color.accentColor.opacity(0.65))
+                .fill(IconTheme.accent.opacity(0.65))
                 .frame(width: 5, height: 5)
                 .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }

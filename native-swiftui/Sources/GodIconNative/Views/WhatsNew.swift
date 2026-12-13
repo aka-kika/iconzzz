@@ -75,11 +75,11 @@ struct WhatsNewSheet: View {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         switch line {
                         case .heading(let text):
-                            Text(text).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 6)
+                            Text(text.uppercased()).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 6)
                         case .bullet(let text):
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Circle().fill(.tint).frame(width: 5, height: 5).offset(y: -2)
-                                Text(text).fixedSize(horizontal: false, vertical: true)
+                                Text(text).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }

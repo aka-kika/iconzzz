@@ -24,7 +24,7 @@ extension IconLibraryStore {
     /// A collection's icons in its own order, skipping ids with no icon.
     func collectionItems(_ id: String) -> [IconItem] {
         guard let collection = metadata.collections.first(where: { $0.id == id }) else { return [] }
-        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = itemsByID
         return collection.iconIDs.compactMap { byID[$0] }
     }
 

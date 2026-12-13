@@ -3,7 +3,6 @@ import Foundation
 struct IconItem: Identifiable, Hashable {
     let id: String
     var displayName: String
-    var fileName: String
     var imageURL: URL
     var imageRevision: String
     var outputFolderURL: URL
@@ -35,6 +34,27 @@ struct IconItem: Identifiable, Hashable {
         let size = pixels <= 256 ? 256 : 512
         let suffix = isDark && darkImageURL != nil ? "_dark" : ""
         let candidate = outputFolderURL.appendingPathComponent("\(id)_\(size)\(suffix).png")
-        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : imageURL(forDarkAppearance: isDark)
+        return GridImageExists.check(candidate) ? candidate : imageURL(forDarkAppearance: isDark)
+    }
+}
+
+/// Whether an icon set file is there, asked once per path between reloads
+/// instead of a disk check every time a tile draws.
+enum GridImageExists {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var known: [String: Bool] = [:]
+
+    static func check(_ url: URL) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if let answer = known[url.path] { return answer }
+        let answer = FileManager.default.fileExists(atPath: url.path)
+        known[url.path] = answer
+        return answer
+    }
+
+    /// Called on every reload: files may have come or gone.
+    static func forget() {
+        lock.lock(); defer { lock.unlock() }
+        known.removeAll()
     }
 }

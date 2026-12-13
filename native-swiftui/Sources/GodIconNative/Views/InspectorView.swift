@@ -2,6 +2,9 @@ import SwiftUI
 
 struct InspectorView: View {
     @EnvironmentObject private var store: IconLibraryStore
+    /// The crop and name being edited; watched here only, so moving a slider
+    /// or typing a name redraws the inspector and not the grid.
+    @ObservedObject var draft: CropDraft
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var isSaving = false
@@ -13,16 +16,117 @@ struct InspectorView: View {
     @State private var monoError: String?
     @State private var copiedColors = false
     @FocusState private var isNameFocused: Bool
+    @AppStorage(IconGridGuide.defaultsKey) private var showsIconGrid = false
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // The inspector's title on the traffic lights' row, level with
+            // the grid's title (Kika, 13 Dec: the name "above the icon,
+            // aligned with the title"): page.title.font, centred on 26.
+            titleRow
+                .frame(height: IconChrome.titleRowHeight)
+                .padding(.leading, 20) // inspector.side
+                // Clear of the inspector button (26 from the right, 24 wide).
+                .padding(.trailing, IconChrome.inspectorToggleFromRight + IconChrome.buttonSize / 2 + 8)
+            // The title row stays put; what scrolls is cut off under it
+            // (Kika, build 132: the preview scrolled up over the name).
+            panel
+                .clipped()
+        }
+    }
+
+    @ViewBuilder
+    private var titleRow: some View {
+        let count = store.selectedItems.count
+        if count > 1 {
+            Text("\(count) Icons Selected")
+                .font(.system(size: 22, weight: .semibold))
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let item = store.selectedItem {
+            HStack(spacing: 8) {
+                InlineNameField(
+                    name: $draft.name,
+                    savedName: item.displayName,
+                    isFocused: $isNameFocused,
+                    onSubmit: save,
+                    fontSize: 22,
+                    weight: .semibold
+                )
+                // The title strip takes clicks as window drags; this hands a
+                // click on the name to the field.
+                .titlebarClickable { isNameFocused = true }
+
+                // Hidden on a Mac that can never run Apple Intelligence.
+                if RenameSuggestionService.availability.isPossible {
+                    Button {
+                        Task { await store.suggestNameForSelected() }
+                    } label: {
+                        // Apple's own mark for Apple Intelligence, the same one
+                        // the Icon menu's naming items show.
+                        Group {
+                            if store.isSuggestingName {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: AppSymbol.appleIntelligence)
+                            }
+                        }
+                        .frame(width: 16, height: 16)
+                    }
+                    // A plain symbol in the muted ink, with the hover ground only
+                    // (Kika, 2026-12-12: no grey plate).
+                    .buttonStyle(PlainSymbolButtonStyle())
+                    .disabled(store.isSuggestingName || !namingAvailable)
+                    .help(namingHelp)
+                    .accessibilityLabel("Suggest Name with Apple Intelligence")
+                    .titlebarClickable {
+                        guard !store.isSuggestingName, namingAvailable else { return }
+                        Task { await store.suggestNameForSelected() }
+                    }
+                }
+            }
+        } else {
+            Color.clear
+        }
+    }
+
+    private var panel: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let item = store.selectedItem {
-                selectedContent(for: item)
+            if store.selectedItems.count > 1 {
+                // Four or more selected show a 2x2 preview; with the AI and tag
+                // rows that is taller than a short window, which squeezed the
+                // whole split view and left a band under it. Scroll instead,
+                // as the one-icon inspector does.
+                ViewThatFits(in: .vertical) {
+                    ManySelectedInspector()
+                    ScrollView {
+                        ManySelectedInspector()
+                            .padding(20) // inspector.side
+                    }
+                    .padding(-20)
+                }
+            } else if let item = store.selectedItem {
+                // The preview is a square as wide as the inspector, up to half
+                // the inspector's height (never under 160): "way bigger, for
+                // the best crop" (Kika, 13 Dec). What does not fit under it
+                // scrolls. One build of the content, not two.
+                GeometryReader { proxy in
+                    let side = min(proxy.size.width, max(Self.previewFloor, proxy.size.height * 0.5))
+                    ScrollView {
+                        selectedContent(for: item, previewHeight: side)
+                            .padding(20) // inspector.side
+                    }
+                    // No scrollIndicators here: Settings › General › Show
+                    // scroll bars decides, as everywhere else (it was always
+                    // .automatic, so the inspector showed one with the switch off).
+                    .padding(-20)
+                }
             } else {
                 ContentUnavailableView("Select an Icon", systemImage: "square.grid.2x2", description: Text("Choose an icon to inspect, crop, or export."))
             }
         }
-        .padding(18)
+        .padding(20) // inspector.side
         .onChange(of: store.selectedID) {
             saveFeedback = nil
         }
@@ -41,15 +145,44 @@ struct InspectorView: View {
         }
     }
 
+    private static let previewFloor: CGFloat = 160
+
+    /// `previewHeight`: the preview's side; nil lets it grow into the free room.
     @ViewBuilder
-    private func selectedContent(for item: IconItem) -> some View {
+    private func selectedContent(for item: IconItem, previewHeight: CGFloat?) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             CropStageView(
                 item: item,
-                crop: $store.cropSettings,
+                crop: $draft.settings,
                 cropSourceURL: store.cropSourceURL(for: item),
                 styleImageURL: isMono ? monoImageURL : nil
             )
+            .frame(minHeight: previewHeight == nil ? Self.previewFloor : nil)
+            .frame(height: previewHeight)
+            .overlay {
+                if store.isRemovingBackground {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Removing the background")
+                }
+            }
+            // No plate: the icon sits straight on the inspector, as large as
+            // its width allows; the checkerboard inside the icon shape still
+            // shows what is see-through (Kika, 13 Dec: the plate read as a
+            // white frame in light mode).
+            .contextMenu {
+                Button("Save Crop") { save() }
+                Button("Reset Crop", action: resetCrop)
+                    .disabled(item.hasComposerDocument)
+                Divider()
+                Toggle("Show Icon Grid", isOn: $showsIconGrid)
+                    .disabled(item.hasComposerDocument)
+                Button("Open Large") { store.isShowingLargeEditor = true }
+                    .disabled(item.hasComposerDocument)
+                Divider()
+                Button("Copy") { store.copySelectedIcons() }
+                Button("Show in Finder") { store.reveal(item) }
+            }
 
             // Both kinds of icon get the same space under the preview, so the
             // preview is the same size either way. The sliders reserve it; for an
@@ -67,22 +200,8 @@ struct InspectorView: View {
                     }
                 }
 
-            HStack(spacing: 8) {
-                TextField("Name", text: $store.cropDraftName)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isNameFocused)
-                    .onSubmit { save() }
-
-                Button {
-                    Task { await store.suggestNameForSelected() }
-                } label: {
-                    Image(systemName: store.isSuggestingName ? "ellipsis" : "sparkles")
-                        .frame(width: 16)
-                }
-                .buttonStyle(.bordered)
-                .disabled(store.isSuggestingName || !namingAvailable)
-                .help(namingHelp)
-            }
+            // Hers in the ink, Apple Intelligence's and the file name's muted.
+            TagListView(item: item)
 
             Button {
                 save()
@@ -90,14 +209,13 @@ struct InspectorView: View {
                 Label(isSaving ? "Saving" : "Save", systemImage: isSaving ? "clock" : "square.and.arrow.down")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .buttonStyle(ProminentButtonStyle())
             .disabled(isSaving)
 
             HStack(spacing: 8) {
                 if let saveFeedback {
                     Text(saveFeedback)
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .transition(.opacity)
                 } else {
@@ -118,22 +236,22 @@ struct InspectorView: View {
             .frame(minHeight: 28)
             .padding(.top, 4)
 
+            // 14 over and under (inspector.divider): the stack's own spacing.
             Divider()
-                .padding(.vertical, 6)
 
-            VStack(spacing: 1) {
+            VStack(spacing: 2) {
                 if store.hasCurrentExport(item) {
-                    InspectorActionRow(title: "Copy Export Path", systemImage: "doc.on.doc") {
+                    InspectorCopyRow(title: "Copy Export Path") {
                         store.copyExportPath(item)
                     }
                 } else {
-                    InspectorActionRow(title: "Export Icon Set…", systemImage: "square.and.arrow.up") {
+                    InspectorActionRow(title: "Export Icon Set", systemImage: "square.and.arrow.up") {
                         Task { await store.export(item) }
                     }
                 }
                 InspectorActionRow(
                     title: item.hasComposerDocument ? "Edit in Icon Composer" : "Open in Icon Composer",
-                    systemImage: "square.stack.3d.up"
+                    systemImage: "square.stack.3d.down.right"
                 ) {
                     Task { await store.openInIconComposer(item) }
                 }
@@ -141,10 +259,21 @@ struct InspectorView: View {
                 .help(IconComposerService.unavailableReason
                       ?? "Saving in Icon Composer updates this icon here, in light and dark.")
 
-                InspectorActionRow(title: "Copy Path", systemImage: "doc.on.doc") {
+                if !item.hasComposerDocument {
+                    InspectorActionRow(
+                        title: store.isRemovingBackground ? "Removing Background…" : "Remove Background",
+                        systemImage: "app.background.dotted"
+                    ) {
+                        Task { await store.removeBackgroundFromSelected() }
+                    }
+                    .disabled(!store.canRemoveBackground)
+                    .help("Cut the icon out of its background, on this Mac. Save keeps it; Undo or Start Over brings the old picture back.")
+                }
+
+                InspectorCopyRow(title: "Copy Path") {
                     store.copyPath(item)
                 }
-                InspectorActionRow(title: "Reveal in Finder", systemImage: "folder") {
+                InspectorActionRow(title: "Show in Finder", systemImage: "folder") {
                     store.reveal(item)
                 }
                 InspectorActionRow(
@@ -155,7 +284,7 @@ struct InspectorView: View {
                 }
 
                 Divider()
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 12) // + the rows' 2 = 14
 
                 InspectorActionRow(title: "Move to Trash", systemImage: "trash", role: .destructive) {
                     store.requestTrash(item)
@@ -184,6 +313,8 @@ struct InspectorView: View {
 
     private func swatchRow(_ swatches: [ColorSwatch], item: IconItem) -> some View {
         HStack(spacing: 8) {
+            // The chips sit on the same neutral grey as the preview.
+            HStack(spacing: 6) {
             ForEach(swatches, id: \.hex) { swatch in
                 Button {
                     store.searchExactly(swatch)
@@ -197,7 +328,7 @@ struct InspectorView: View {
                         .overlay {
                             if case .precise(let active) = store.colorQuery, active.hex == swatch.hex {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(Color.accentColor, lineWidth: 2)
+                                    .stroke(IconTheme.accent, lineWidth: 2)
                                     .padding(-3)
                             }
                         }
@@ -205,6 +336,14 @@ struct InspectorView: View {
                 .buttonStyle(.plain)
                 .help("Find icons in exactly this colour (\(Int((swatch.weight * 100).rounded()))% of this icon)")
                 .accessibilityLabel("Find icons in this colour")
+            }
+
+            }
+            .padding(4)
+            .background {
+                if !swatches.isEmpty {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous).fill(IconTheme.iconGround) // radius.card
+                }
             }
 
             if !swatches.isEmpty {
@@ -217,7 +356,8 @@ struct InspectorView: View {
                     }
                 } label: {
                     Image(systemName: copiedColors ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 13, weight: .medium))
+                        // The size of the inspector's other bare symbols.
+                        .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                         .frame(width: 20, height: 28)
                         .contentTransition(.symbolEffect(.replace))
@@ -231,21 +371,7 @@ struct InspectorView: View {
     }
 
     private var cropControls: some View {
-        VStack(spacing: 8) {
-            CropControlRow(title: "Zoom", value: $store.cropSettings.zoom, range: 0.45...2.4, valueText: store.cropSettings.zoom.formatted(.number.precision(.fractionLength(2))))
-            CropControlRow(title: "X", value: $store.cropSettings.offsetX, range: -360...360, valueText: store.cropSettings.offsetX.formatted(.number.precision(.fractionLength(0))))
-            CropControlRow(title: "Y", value: $store.cropSettings.offsetY, range: -360...360, valueText: store.cropSettings.offsetY.formatted(.number.precision(.fractionLength(0))))
-            CropControlRow(
-                title: store.cropSettings.roundness == CropSettings.appleHIGRoundness ? "Round" : "Round •",
-                value: $store.cropSettings.roundness,
-                range: CropSettings.roundnessRange,
-                valueText: store.cropSettings.roundness.formatted(.number.precision(.fractionLength(2)))
-            )
-            .help(store.cropSettings.roundness == CropSettings.appleHIGRoundness
-                  ? "Apple's icon-grid corner radius."
-                  : "This icon only — the library default stays at Apple's icon-grid radius.")
-        }
-        .padding(.top, 2)
+        CropSliders(draft: draft)
     }
 
     private var composerControls: some View {
@@ -261,17 +387,17 @@ struct InspectorView: View {
                 controlSize: .small
             )
             .opacity(isMono ? 1 : 0.4)
-            .animation(.easeOut(duration: 0.15), value: isMono)
+            .animation(.easeOut(duration: isMono ? 0.12 : 0.22), value: isMono)
             .accessibilityLabel("Mono style")
             .accessibilityHint(isMono ? "" : "Switches to Mono")
 
-            Label("Shape and layers live in Icon Composer", systemImage: "square.stack.3d.up")
-                .font(.caption)
+            Label("Shape and layers live in Icon Composer", systemImage: "square.stack.3d.down.right")
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
             if let monoError {
                 Text(monoError)
-                    .font(.caption)
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
@@ -360,36 +486,92 @@ struct InspectorView: View {
     }
 }
 
-private struct InspectorActionRow: View {
+struct InspectorActionRow: View {
     let title: String
     let systemImage: String
     var role: ButtonRole? = nil
     let action: () -> Void
-    @State private var isHovering = false
 
     var body: some View {
         Button(role: role, action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: systemImage)
-                    .frame(width: 18)
-                    .foregroundStyle(role == .destructive ? Color.red : Color.secondary)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .foregroundStyle(role == .destructive ? Color.red : Color.primary)
-                Spacer()
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isHovering ? Color.primary.opacity(0.08) : Color.clear)
-            )
-            .contentShape(Rectangle())
+            InspectorRowLabel(title: title, systemImage: systemImage, isDestructive: role == .destructive)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
-        .onHover { isHovering = $0 }
+    }
+}
+
+/// A copy row that says it copied, where the click was: a check in the
+/// accent and "Copied" for 1.4 s (Design Ops, hover.copy.done; Kika, 13 Dec:
+/// "there is no indicator for copy").
+struct InspectorCopyRow: View {
+    let title: String
+    let action: () -> Void
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            action()
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(1.4))
+                if !Task.isCancelled { copied = false }
+            }
+        } label: {
+            InspectorRowLabel(
+                title: copied ? "Copied" : title,
+                systemImage: copied ? "checkmark" : "doc.on.doc",
+                symbolTint: copied ? IconTheme.accent : nil
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "Copied" : title)
+    }
+}
+
+/// One line of the inspector's action list: a symbol, the title, and the
+/// row's hover wash (color only, quick in and slower out).
+struct InspectorRowLabel: View {
+    let title: String
+    let systemImage: String
+    var isDestructive = false
+    /// The symbol's colour when it says something (a copy's check).
+    var symbolTint: Color? = nil
+    var trailingSymbol: String? = nil
+    @State private var isHovering = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 14.5, weight: .light))
+                .frame(width: 18)
+                .foregroundStyle(isDestructive ? Color.red : (symbolTint ?? Color.secondary))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 12.5))
+                .foregroundStyle(isDestructive ? Color.red : Color.primary)
+            Spacer()
+            if let trailingSymbol {
+                Image(systemName: trailingSymbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHovering && isEnabled ? Color.primary.opacity(0.05) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { inside in
+            withAnimation(.easeOut(duration: inside ? 0.12 : 0.22)) { isHovering = inside }
+        }
     }
 }
 
@@ -401,4 +583,87 @@ private struct MonoKey: Equatable {
     let style: String
     let isDark: Bool
     let tint: String
+}
+
+/// The icon's name as plain text on the inspector's paper, editable in place
+/// (Kika, 2026-12-12: "no box and no frame around the name"). A click or Tab
+/// puts the cursor in; Return saves; Escape puts the saved name back. While
+/// editing, a 1 pt underline in the line mix; on hover, the manual's row
+/// hover ground. At rest a long name truncates in the middle, whole in help.
+private struct InlineNameField: View {
+    @Binding var name: String
+    let savedName: String
+    var isFocused: FocusState<Bool>.Binding
+    let onSubmit: () -> Void
+    var fontSize: CGFloat = 16 // type.field
+    var weight: Font.Weight = .regular
+    @State private var isHovering = false
+
+    var body: some View {
+        let editing = isFocused.wrappedValue
+        TextField("Name", text: $name)
+            .textFieldStyle(.plain)
+            .font(.system(size: fontSize, weight: weight))
+            // At rest the field's own text is clear and the same name shows
+            // over it, truncated in the middle. The field itself stays (zero
+            // opacity would drop it from clicks, Tab and VoiceOver).
+            .foregroundStyle(editing ? IconTheme.ink : Color.clear)
+            .focused(isFocused)
+            .onSubmit(onSubmit)
+            .onExitCommand {
+                name = savedName
+                isFocused.wrappedValue = false
+            }
+            .overlay(alignment: .leading) {
+                if !editing {
+                    Text(name.isEmpty ? "Name" : name)
+                        .font(.system(size: fontSize, weight: weight))
+                        .foregroundStyle(name.isEmpty ? IconTheme.faint : IconTheme.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.vertical, 4)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(IconTheme.line)
+                    .frame(height: 1)
+                    .opacity(editing ? 1 : 0)
+            }
+            .background {
+                RoundedRectangle(cornerRadius: 6, style: .continuous) // hover.row.radius
+                    .fill(IconTheme.ink.opacity(isHovering && !editing ? 0.05 : 0)) // hover.row
+                    .padding(.horizontal, -6)
+            }
+            .contentShape(Rectangle())
+            .onHover { inside in
+                withAnimation(.easeOut(duration: inside ? 0.12 : 0.22)) { isHovering = inside }
+            }
+            .help(name)
+            .accessibilityLabel("Name")
+    }
+}
+
+/// A bare symbol button: the muted ink, a soft ground under the pointer.
+struct PlainSymbolButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14))
+            .foregroundStyle(isHovering ? IconTheme.ink : IconTheme.muted)
+            .frame(width: 26, height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(IconTheme.ink.opacity(isHovering && isEnabled ? 0.05 : 0))
+            )
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                withAnimation(.easeOut(duration: inside ? 0.12 : 0.22)) { isHovering = inside }
+            }
+    }
 }

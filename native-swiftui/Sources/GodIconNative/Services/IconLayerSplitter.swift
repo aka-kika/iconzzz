@@ -18,8 +18,6 @@ struct IconLayerSplitter {
         /// The average colour of the plate (the artwork minus the subject), for
         /// Icon Composer's fill. Formatted the way `icon.json` writes colours.
         let plateColor: String
-        /// Share of the icon's opaque area the subject covers.
-        let coverage: Double
     }
 
     /// A subject smaller than this is probably a stray detail; larger than this
@@ -68,7 +66,7 @@ struct IconLayerSplitter {
             return nil
         }
 
-        return Split(subjectPNG: png, plateColor: plateColor, coverage: coverage)
+        return Split(subjectPNG: png, plateColor: plateColor)
     }
 
     private func average(of image: CIImage, extent: CGRect, context: CIContext)

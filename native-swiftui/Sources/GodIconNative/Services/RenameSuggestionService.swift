@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FoundationModels
 
@@ -19,6 +20,11 @@ struct RenameSuggestionService {
 
         var isReady: Bool { self == .ready }
 
+        /// False on a Mac that can never run it. Its buttons are then hidden,
+        /// not greyed, as Apple does with its own Apple Intelligence features;
+        /// Settings and About still say why (coordinator, 2026-12-12).
+        var isPossible: Bool { self != .unsupported }
+
         /// A short line for the UI. `nil` when everything is fine.
         var explanation: String? {
             switch self {
@@ -29,7 +35,16 @@ struct RenameSuggestionService {
         }
     }
 
+    /// The answer, kept for a few seconds. Asking the system reads its
+    /// eligibility files and talks to a service each time (several ms), and
+    /// 0.9.0 asked once per visible grid tile on every redraw: a third of the
+    /// main thread while a crop slider moved. Kept for 10 s, and asked again
+    /// at once when the app comes to the front (Settings may have changed).
     static var availability: Availability {
+        AvailabilityCache.shared.value(ask: askSystem)
+    }
+
+    private static func askSystem() -> Availability {
         guard #available(macOS 27.0, *) else { return .unsupported }
         let model = SystemLanguageModel.default
         switch model.availability {
@@ -73,6 +88,50 @@ struct RenameSuggestionService {
             return nil
         }
     }
+
+    /// Tags for an image: what it shows, its style or mood, its shape. `nil`
+    /// when the on-device model could not answer.
+    func suggestedTags(forImageAt url: URL) async -> (subject: [String], style: [String], shape: [String])? {
+        guard #available(macOS 27.0, *), Self.availability.isReady else { return nil }
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        // A fresh session per icon, as for names.
+        let session = LanguageModelSession(instructions: Self.taggingInstructions)
+        do {
+            let response = try await session.respond(
+                generating: IconTagging.self,
+                options: GenerationOptions(temperature: 0.2)
+            ) {
+                "Tag this app icon."
+                Attachment(imageURL: url)
+            }
+            let tags = response.content
+            // Parts and plain shapes ("line", "dot", "handle") say nothing a
+            // search would ask for; numbers and colours neither.
+            let subject = tags.subject.filter { !Self.vagueSubjects.contains($0.lowercased()) }
+            return (subject, tags.style, tags.shape)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Subject words that name a part, a plain shape, a colour or a count.
+    static let vagueSubjects: Set<String> = [
+        "line", "lines", "shape", "shapes", "dot", "dots", "circle", "circles", "square", "squares",
+        "rectangle", "rectangles", "grid", "bar", "bars", "base", "handle", "tip", "shade", "sign",
+        "symbol", "object", "color", "colour", "colors", "colours", "background", "one", "two", "three",
+        "green", "blue", "red", "yellow", "white", "black", "pink", "purple", "orange", "brown", "grey", "gray",
+    ]
+
+    @available(macOS 27.0, *)
+    private static let taggingInstructions = """
+    You tag app icon artwork so a designer can find it by searching in plain words.
+    Use lowercase English words. Only what is actually visible.
+    Subjects are the things a person would search for: the object, animal, plant or \
+    activity the icon shows, and a word for its idea only when the picture clearly \
+    means it. Never parts of a thing or plain shapes (line, dot, circle, handle), \
+    never colours, never counts.
+    Never brand names, never the words icon, app, logo or image.
+    """
 
     @available(macOS 27.0, *)
     private static let instructions = """
@@ -201,6 +260,17 @@ struct RenameSuggestionService {
 
 @available(macOS 27.0, *)
 @Generable
+private struct IconTagging {
+    @Guide(description: "What the artwork shows and its idea, as words a person would search for: the main subject first, then its idea. Examples: a rabbit icon gives 'rabbit'; a camera gives 'camera', 'photo'. Not parts, shapes, colours or counts.", .count(1...4))
+    var subject: [String]
+    @Guide(description: "Its mood first, then its style, as single words. Mood examples: 'calm', 'playful', 'cheerful', 'serious', 'warm', 'cute'. Style examples: 'minimal', 'bold', 'retro', 'elegant', 'flat'.", .count(1...3))
+    var style: [String]
+    @Guide(description: "The subject's shape, as single words, if it has a clear one. Examples: 'round', 'square', 'tall', 'wide'.", .count(0...2))
+    var shape: [String]
+}
+
+@available(macOS 27.0, *)
+@Generable
 private struct IconNaming {
     @Guide(description: """
     A two to four word Title Case name for this icon. Lead with the dominant \
@@ -209,4 +279,40 @@ private struct IconNaming {
     No punctuation, no brand names, no file names, no word 'Icon'.
     """)
     var name: String
+}
+
+/// Holds the last Apple Intelligence answer (see `availability`). Locked, as
+/// naming runs ask from background tasks too.
+private final class AvailabilityCache: @unchecked Sendable {
+    static let shared = AvailabilityCache()
+    private static let lifetime: TimeInterval = 10
+    private let lock = NSLock()
+    private var answer: (value: RenameSuggestionService.Availability, at: Date)?
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.forget() }
+    }
+
+    func value(ask: () -> RenameSuggestionService.Availability) -> RenameSuggestionService.Availability {
+        lock.lock()
+        if let answer, Date().timeIntervalSince(answer.at) < Self.lifetime {
+            lock.unlock()
+            return answer.value
+        }
+        lock.unlock()
+        let fresh = ask()
+        lock.lock()
+        answer = (fresh, Date())
+        lock.unlock()
+        return fresh
+    }
+
+    func forget() {
+        lock.lock()
+        answer = nil
+        lock.unlock()
+    }
 }

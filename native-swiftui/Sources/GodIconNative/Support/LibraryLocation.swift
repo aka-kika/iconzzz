@@ -3,7 +3,7 @@ import AppKit
 /// Where the library lives, and setting it up.
 ///
 /// The folder is a saved setting, written only when you pick one in
-/// Settings › General. With nothing saved, iconzzz uses the library the build
+/// Settings › Library. With nothing saved, iconzzz uses the library the build
 /// points at (ICON_CROPPER_ROOT, for a development build) when it exists, and
 /// otherwise ~/Pictures/iconzzz. Either way the folder structure is created if
 /// it is missing.
@@ -58,7 +58,7 @@ enum LibraryLocation {
         return defaultURL
     }
 
-    /// True when `url` is the folder saved in Settings › General, which was a
+    /// True when `url` is the folder saved in Settings › Library, which was a
     /// library when it was picked.
     static func isSavedLocation(_ url: URL) -> Bool {
         guard let saved = UserDefaults.standard.string(forKey: key) else { return false }
@@ -103,7 +103,7 @@ enum LibraryLocation {
             alert.informativeText = "iconzzz restarts to open it. The current library stays where it is."
         } else {
             alert.messageText = "Start a new library in “\(url.lastPathComponent)”?"
-            alert.informativeText = "iconzzz sets up its folders there and restarts. The current library stays where it is, and you can switch back in Settings › General."
+            alert.informativeText = "iconzzz sets up its folders there and restarts. The current library stays where it is, and you can switch back in Settings › Library."
         }
         alert.addButton(withTitle: "Switch and Restart")
         alert.addButton(withTitle: "Cancel")

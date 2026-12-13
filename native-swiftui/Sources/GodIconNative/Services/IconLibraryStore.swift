@@ -4,29 +4,67 @@ import Foundation
 @MainActor
 final class IconLibraryStore: ObservableObject {
     @Published private(set) var items: [IconItem] = [] {
-        didSet { searchTexts = nil }
+        didSet { searchIndex = nil; visibleCache = nil; itemsByIDCache = nil }
     }
     @Published var metadata: IconMetadata = .empty {
-        didSet { searchTexts = nil }
+        didSet { searchIndex = nil; visibleCache = nil }
     }
-    /// Each icon's search text, built once after items or metadata change
-    /// rather than for every icon on every keystroke.
-    private var searchTexts: [String: String]?
+    /// The grid's list, kept until one of its inputs changes: it was
+    /// filtered, ranked and sorted again on every use, several times a redraw.
+    private var visibleCache: [IconItem]?
+    /// Icons by id, built once per change to `items` (sidebar counts asked for
+    /// it per collection row, per redraw).
+    private var itemsByIDCache: [String: IconItem]?
+    var itemsByID: [String: IconItem] {
+        if let itemsByIDCache { return itemsByIDCache }
+        let built = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        itemsByIDCache = built
+        return built
+    }
+    /// Search that reads a sentence (`IconSearch`), and each icon as it sees
+    /// it, built once after items or metadata change rather than per keystroke.
+    let search = IconSearch()
+    private var searchIndex: [IconSearch.Document]? {
+        didSet { rankedSearches = [:]; rankedOrder = [] }
+    }
+    /// The last few searches' rankings over the whole library, by query, so
+    /// deleting a letter and typing it again does not rank everything anew.
+    private var rankedSearches: [String: [String]] = [:]
+    private var rankedOrder: [String] = []
+    private static let rankedKept = 16
     @Published var selectedID: String?
     @Published var selectedIDs: Set<String> = []
+    /// Where a Shift-click or Shift-arrow range starts: the icon last clicked
+    /// without Shift, as in Finder.
+    var selectionAnchorID: String?
+    /// True after a click on empty grid space cleared the selection: a reload
+    /// or a filter change then leaves it empty instead of picking the first icon.
+    var keepsEmptySelection = false
     /// What the sidebar shows. Switching keeps the selected icon only when
     /// it is still on screen, so the inspector never shows an icon that is
     /// not in the grid.
     @Published var selection: LibraryFilter = .active {
         didSet {
+            visibleCache = nil
             guard selection != oldValue else { return }
             UserDefaults.standard.set(selection.storageValue, forKey: Self.sidebarKey)
             keepSelectionVisible()
         }
     }
     @Published var statusText = "Loading..."
-    @Published var cropDraftName = ""
-    @Published var cropSettings = CropSettings.default
+    /// The crop and name being edited live in their own object, watched
+    /// only by the inspector: as the store's own published values, each
+    /// slider step and each typed letter redrew the whole grid with every
+    /// tile's menu (0.9.0 on a 700-icon library: 234 ms per slider step).
+    let draft = CropDraft()
+    var cropDraftName: String {
+        get { draft.name }
+        set { draft.name = newValue }
+    }
+    var cropSettings: CropSettings {
+        get { draft.settings }
+        set { draft.settings = newValue }
+    }
     /// A different original picked with Start Over from Imported Original,
     /// held until Save. Selecting another icon drops it.
     @Published var cropDraftSource: URL?
@@ -50,25 +88,46 @@ final class IconLibraryStore: ObservableObject {
     /// An icon the search hides stops being selected, so ⌘⌫, ⌘S and Export
     /// never act on one she cannot see.
     @Published var searchText = "" {
-        didSet { if searchText != oldValue { keepSelectionVisible() } }
+        didSet { visibleCache = nil; if searchText != oldValue { keepSelectionVisible() } }
     }
     /// The keyboard shortcut list is over the window.
     @Published var isShowingShortcuts = false
+    /// The large crop editor (Space): the selected icon at window size.
+    @Published var isShowingLargeEditor = false
+    /// Remove Background is cutting (the preview shows that it works).
+    @Published var isRemovingBackground = false
     /// Tiles per row right now, so the arrow keys can move up and down.
     var gridColumnCount = 1
     /// The colour bar's search, if any. Combines with the text search.
     @Published var colorQuery: ColorQuery? {
-        didSet { if colorQuery != oldValue { keepSelectionVisible() } }
+        didSet { visibleCache = nil; if colorQuery != oldValue { keepSelectionVisible() } }
     }
     /// Each icon's main colours, from `ColorIndex`. Filled in the background.
     @Published var colorProfiles: [String: [ColorSwatch]] = [:] {
         // Read colours can hide an icon a colour search was still showing.
-        didSet { if colorQuery != nil { keepSelectionVisible() } }
+        didSet { visibleCache = nil; if colorQuery != nil { keepSelectionVisible() } }
     }
     var colorIndexTask: Task<Void, Never>?
+    /// The icons (id and revision) the colour profiles were last made for,
+    /// and the ones a pass is making them for now: a reload that changed no
+    /// icon starts no new pass (a naming run reloads after every rename).
+    var colorIndexDoneKey: [String]?
+    var colorIndexRunningKey: [String]?
     /// Set while the whole library is being named; drives the progress bar.
     @Published var libraryNaming: LibraryNamingProgress?
     var libraryNamingTask: Task<Void, Never>?
+    /// Icons just imported that still wait for their Apple Intelligence name;
+    /// their tiles show a quiet sign (Kika, 13 Dec: import "should feel
+    /// almost instant", the name comes after).
+    @Published var namingIDs: Set<String> = []
+    var importNamingQueue: [String] = []
+    var importNamingTask: Task<Void, Never>?
+    /// The icons the grid is dragging, noted when the drag begins: a drop on
+    /// a collection reads them here, as the drag itself carries pictures.
+    var gridDrag: (ids: [String], at: Date)?
+    /// Set while Tag Library runs; `renamed` counts the icons tagged.
+    @Published var libraryTagging: LibraryNamingProgress?
+    var libraryTaggingTask: Task<Void, Never>?
 
     /// The one-level undo. Returns false when it could not put things back,
     /// after saying why in the status line.
@@ -91,8 +150,11 @@ final class IconLibraryStore: ObservableObject {
     /// icons.meta.json is damaged or missing and a backup can stand in: the
     /// window offers it once per launch.
     @Published var restoreOffer: MetadataRestoreOffer?
-    /// Waiting for "Move to Trash?" to be answered.
-    @Published var trashCandidate: IconItem?
+    /// Waiting for "Move to Trash?" to be answered: one icon or many.
+    @Published var trashCandidates: [IconItem] = []
+    /// The question came from the plain Delete key: it always asks, so it
+    /// offers no "Do not ask again".
+    @Published var trashQuestionAlwaysAsks = false
     private var hasOfferedRestore = false
 
     enum MetadataError: LocalizedError {
@@ -101,6 +163,9 @@ final class IconLibraryStore: ObservableObject {
         /// evicted to the cloud, or is still being copied back.
         case missing
         case libraryFolderMissing(String)
+        /// The file on disk is newer than the one in memory: a restored
+        /// backup, a sync from another Mac, or a hand edit.
+        case changedOutside
         var errorDescription: String? {
             switch self {
             case .unreadable:
@@ -108,7 +173,9 @@ final class IconLibraryStore: ObservableObject {
             case .missing:
                 "icons.meta.json could not be found, though the library has icons. Nothing was saved, so names, crops and collections are safe. Put the file back (copies are in backups/metadata) and press ⌘R."
             case .libraryFolderMissing(let path):
-                "Library folder not found: \(path). Connect the drive or choose the folder in Settings › General."
+                "Library folder not found: \(path). Connect the drive or choose the folder in Settings › Library."
+            case .changedOutside:
+                "icons.meta.json changed outside iconzzz, so nothing was saved over it. The newer file is read in now; make your last change again."
             }
         }
     }
@@ -149,7 +216,7 @@ final class IconLibraryStore: ObservableObject {
         namesNewIconsWithAI = UserDefaults.standard.bool(forKey: Self.aiNamingKey)
 
         let rootURL = root ?? LibraryLocation.resolve()
-        // The folder picked in Settings › General was a library. If it is not
+        // The folder picked in Settings › Library was a library. If it is not
         // one now, the drive is unplugged or the folder moved: setting it up
         // would open an empty library and put new imports into it.
         let missing = (mustExist ?? LibraryLocation.isSavedLocation(rootURL)) && !LibraryLocation.isLibrary(rootURL)
@@ -187,6 +254,13 @@ final class IconLibraryStore: ObservableObject {
 
 
     var visibleItems: [IconItem] {
+        if let visibleCache { return visibleCache }
+        let built = buildVisibleItems()
+        visibleCache = built
+        return built
+    }
+
+    private func buildVisibleItems() -> [IconItem] {
         let base: [IconItem] = switch selection {
         case .all:
             items
@@ -198,22 +272,14 @@ final class IconLibraryStore: ObservableObject {
             collectionItems(id)
         }
 
-        let tokens = searchText
-            .lowercased()
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-        let texts: [String: String]
-        if tokens.isEmpty {
-            texts = [:]
-        } else if let cached = searchTexts {
-            texts = cached
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        let matched: [IconItem]
+        if query.isEmpty {
+            matched = base
         } else {
-            texts = Dictionary(items.map { ($0.id, searchableText(for: $0)) }, uniquingKeysWith: { first, _ in first })
-            searchTexts = texts
-        }
-        let matched = tokens.isEmpty ? base : base.filter { item in
-            let haystack = texts[item.id] ?? ""
-            return tokens.allSatisfy { haystack.contains($0) }
+            // Ranked best first: an exact name, then the most and best matches.
+            let place = Dictionary(rankedIDs(for: query).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+            matched = base.filter { place[$0.id] != nil }.sorted { place[$0.id]! < place[$1.id]! }
         }
 
         guard let colorQuery else { return matched }
@@ -227,7 +293,8 @@ final class IconLibraryStore: ObservableObject {
             return score > 0 ? (item, score) : nil
         }
         let pending = matched.filter { colorProfiles[$0.id] == nil }
-        if case .free = colorQuery {
+        // Words rank and colour only filters: with a search, its order stays.
+        if case .free = colorQuery, query.isEmpty {
             return scored.sorted { $0.1 > $1.1 }.map(\.0) + pending
         }
         return scored.map(\.0) + pending
@@ -241,6 +308,10 @@ final class IconLibraryStore: ObservableObject {
             selectedIDs.formIntersection(visible.map(\.id))
             return
         }
+        if selectedID == nil, keepsEmptySelection {
+            selectedIDs = []
+            return
+        }
         if let first = visible.first {
             select(first)
         } else {
@@ -249,13 +320,36 @@ final class IconLibraryStore: ObservableObject {
         }
     }
 
+    /// The whole library ranked for a query, kept until the query, the icons
+    /// or their metadata change.
+    private func rankedIDs(for query: String) -> [String] {
+        if let ids = rankedSearches[query] { return ids }
+        let ids = search.rank(query, documents: searchDocuments())
+        rankedSearches[query] = ids
+        rankedOrder.append(query)
+        if rankedOrder.count > Self.rankedKept {
+            rankedSearches[rankedOrder.removeFirst()] = nil
+        }
+        return ids
+    }
+
     /// Everything an icon can be found by: its name, the names it used to
-    /// have, what Apple Intelligence sees in it, and the file it came from.
-    private func searchableText(for item: IconItem) -> String {
-        ([item.id, item.displayName, item.sourceFile ?? "", metadata.descriptions[item.id] ?? ""]
-            + (metadata.aliases[item.id] ?? []))
-            .joined(separator: " ")
-            .lowercased()
+    /// have, its tags, what Apple Intelligence sees in it, and the words of the
+    /// file it came from.
+    private func searchDocuments() -> [IconSearch.Document] {
+        if let searchIndex { return searchIndex }
+        let documents = items.map { item in
+            search.document(
+                id: item.id,
+                name: item.displayName,
+                formerNames: metadata.aliases[item.id] ?? [],
+                description: metadata.descriptions[item.id],
+                tags: metadata.tags[item.id],
+                source: item.sourceFile
+            )
+        }
+        searchIndex = documents
+        return documents
     }
 
     func reload() async {
@@ -269,6 +363,7 @@ final class IconLibraryStore: ObservableObject {
             if metadataSyncDate == nil || metadataFileDate() != metadataSyncDate {
                 metadata = try loadMetadata()
             }
+            GridImageExists.forget()
             items = try loadItems(metadata: metadata)
             if let restored = restoredSelection {
                 restoredSelection = nil
@@ -282,7 +377,7 @@ final class IconLibraryStore: ObservableObject {
             let visibleIDs = Set(visible.map(\.id))
             selectedIDs.formIntersection(visibleIDs)
             let previousSelectedID = selectedID
-            if selectedID == nil || !visibleIDs.contains(selectedID ?? "") {
+            if selectedID == nil ? !keepsEmptySelection : !visibleIDs.contains(selectedID ?? "") {
                 // Only an icon the grid shows; the inspector never shows a hidden one.
                 selectedID = visible.first?.id
             }
@@ -332,13 +427,18 @@ final class IconLibraryStore: ObservableObject {
     }
 
     func select(_ item: IconItem, modifiers: NSEvent.ModifierFlags = []) {
+        keepsEmptySelection = false
+        let visible = visibleItems
         if modifiers.contains(.shift),
-           let selectedID,
-           let anchorIndex = visibleItems.firstIndex(where: { $0.id == selectedID }),
-           let itemIndex = visibleItems.firstIndex(where: { $0.id == item.id }) {
+           let anchor = selectionAnchorID ?? selectedID,
+           let anchorIndex = visible.firstIndex(where: { $0.id == anchor }),
+           let itemIndex = visible.firstIndex(where: { $0.id == item.id }) {
+            // From the anchor to this icon; the anchor stays, so a second
+            // Shift-click makes the range shorter or longer, as in Finder.
             let bounds = min(anchorIndex, itemIndex)...max(anchorIndex, itemIndex)
-            selectedIDs = Set(visibleItems[bounds].map(\.id))
+            selectedIDs = Set(visible[bounds].map(\.id))
             self.selectedID = item.id
+            selectionAnchorID = anchor
             syncCropDraft(resetCrop: true)
             return
         }
@@ -346,10 +446,15 @@ final class IconLibraryStore: ObservableObject {
         if modifiers.contains(.command) {
             if selectedIDs.contains(item.id) {
                 selectedIDs.remove(item.id)
-                selectedID = selectedIDs.contains(selectedID ?? "") ? selectedID : selectedIDs.first
+                if !selectedIDs.contains(selectedID ?? "") {
+                    // The next one in grid order takes the inspector.
+                    selectedID = visible.first(where: { selectedIDs.contains($0.id) })?.id
+                }
+                if selectedID == nil { keepsEmptySelection = true }
             } else {
                 selectedIDs.insert(item.id)
                 selectedID = item.id
+                selectionAnchorID = item.id
             }
             syncCropDraft(resetCrop: true)
             return
@@ -357,6 +462,7 @@ final class IconLibraryStore: ObservableObject {
 
         selectedID = item.id
         selectedIDs = [item.id]
+        selectionAnchorID = item.id
         syncCropDraft(resetCrop: true)
     }
 
@@ -380,6 +486,21 @@ final class IconLibraryStore: ObservableObject {
     func registerUndo(_ action: @escaping () async -> Bool) {
         undoAction = action
         canUndo = true
+        undoGeneration += 1
+    }
+
+    /// Counts every change to the undo slot. A long run notes it at its start
+    /// and takes the slot at its end only when nothing else took it meanwhile,
+    /// so a Trash or a tag made during the run keeps its own ⌘Z.
+    private(set) var undoGeneration = 0
+
+    /// Registers `action` only if the slot is as it was at `mark`. Returns
+    /// whether it did.
+    @discardableResult
+    func registerUndo(ifUnchangedSince mark: Int, _ action: @escaping () async -> Bool) -> Bool {
+        guard undoGeneration == mark else { return false }
+        registerUndo(action)
+        return true
     }
 
     /// A change the older undo no longer fits: it could restore stale ids
@@ -387,6 +508,7 @@ final class IconLibraryStore: ObservableObject {
     func clearUndo() {
         undoAction = nil
         canUndo = false
+        undoGeneration += 1
     }
 
     func undo() async {
@@ -398,24 +520,58 @@ final class IconLibraryStore: ObservableObject {
     }
 
     func moveIconToTrash(_ item: IconItem) async {
-        let generatedURLs = [
+        await moveIconsToTrash([item])
+    }
+
+    /// Everything an icon leaves on disk: the gallery image, the set of
+    /// sizes, the export, the Icon Composer document and the original.
+    private func trashableURLs(for item: IconItem) -> [URL] {
+        [
             collectionURL.appendingPathComponent("\(item.id)_1024.png"),
             item.outputFolderURL,
             exportFolderURL(for: item),
             IconComposerService().documentURL(for: item.id, in: composerURL),
             item.originalURL
         ].compactMap { $0 }
+    }
 
-        let id = item.id
-        let prevName = metadata.names[id]
-        let prevSource = metadata.sources[id]
-        let prevUsed = metadata.used[id]
-        let prevCrop = metadata.crops[id]
-        let prevDescription = metadata.descriptions[id]
-        let prevAliases = metadata.aliases[id]
-        let prevMemberships = collectionMemberships(of: id)
+    /// Moves icons to the Finder Trash as one change: all of them go, or —
+    /// when one file can't — none do. One ⌘Z brings them all back.
+    func moveIconsToTrash(_ itemsToTrash: [IconItem]) async {
+        var seen = Set<String>()
+        let targets = itemsToTrash.filter { seen.insert($0.id).inserted }
+        guard !targets.isEmpty else { return }
+        let ids = targets.map(\.id)
+        let idSet = Set(ids)
+
+        /// What each icon had in the metadata, for the undo.
+        struct Kept {
+            let id: String
+            let name: String?
+            let source: String?
+            let used: Bool?
+            let crop: CropSettings?
+            let description: String?
+            let aliases: [String]?
+            let tags: IconTags?
+        }
+        let kept = ids.map { id in
+            Kept(id: id, name: metadata.names[id], source: metadata.sources[id], used: metadata.used[id],
+                 crop: metadata.crops[id], description: metadata.descriptions[id], aliases: metadata.aliases[id],
+                 tags: metadata.tags[id])
+        }
+        // Where each sat in a collection; put back lowest place first, so
+        // icons that sat next to each other come back in their order.
+        let memberships = ids.flatMap { id in
+            collectionMemberships(of: id).map { (iconID: id, collectionID: $0.collectionID, index: $0.index) }
+        }.sorted { $0.index < $1.index }
+        // The icon after the trashed ones takes the selection, as in Photos.
+        let visibleBefore = visibleItems
+        let firstPlace = visibleBefore.firstIndex { idSet.contains($0.id) }
+        let primaryBefore = selectedID
+
         do {
-            try backups.checkpoint("before trash \(id)")
+            try backups.checkpoint(ids.count == 1 ? "before trash \(ids[0])" : "before trash \(ids.count) icons")
         } catch {
             statusText = "Trash stopped: \(error.localizedDescription)"
             return
@@ -427,30 +583,35 @@ final class IconLibraryStore: ObservableObject {
         var untracked: [String] = []
         let metadataBefore = metadata
         do {
-            for url in generatedURLs where FileManager.default.fileExists(atPath: url.path) {
-                var trashedURL: NSURL?
-                try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
-                if let trashed = trashedURL as URL? {
-                    restorePairs.append((from: trashed, to: url))
-                } else {
-                    untracked.append(url.lastPathComponent)
+            for item in targets {
+                for url in trashableURLs(for: item) where FileManager.default.fileExists(atPath: url.path) {
+                    var trashedURL: NSURL?
+                    try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
+                    if let trashed = trashedURL as URL? {
+                        restorePairs.append((from: trashed, to: url))
+                    } else {
+                        untracked.append(url.lastPathComponent)
+                    }
+                    trashedCount += 1
                 }
-                trashedCount += 1
             }
 
-            metadata.names[id] = nil
-            metadata.sources[id] = nil
-            metadata.used[id] = nil
-            metadata.crops[id] = nil
-            metadata.descriptions[id] = nil
-            metadata.aliases[id] = nil
-            removeFromAllCollections(id)
+            for id in ids {
+                metadata.names[id] = nil
+                metadata.sources[id] = nil
+                metadata.used[id] = nil
+                metadata.crops[id] = nil
+                metadata.descriptions[id] = nil
+                metadata.aliases[id] = nil
+                metadata.tags[id] = nil
+                removeFromAllCollections(id)
+            }
 
             try saveMetadata(metadata)
         } catch {
-            // Half a trash leaves the icon gone from the grid with its
-            // other files and metadata still here, and nothing to undo.
-            // Everything already in the Trash comes back instead.
+            // Half a trash leaves icons gone from the grid with their other
+            // files and metadata still here, and nothing to undo. Everything
+            // already in the Trash comes back instead.
             metadata = metadataBefore
             let fm = FileManager.default
             var stranded = untracked
@@ -465,21 +626,42 @@ final class IconLibraryStore: ObservableObject {
                 : "Trash failed: \(error.localizedDescription) Still in the Trash: \(stranded.joined(separator: ", "))"
             return
         }
-        selectedIDs.remove(id)
-        if selectedID == id {
-            selectedID = selectedIDs.first
+        selectedIDs.subtract(idSet)
+        if let selectedID, idSet.contains(selectedID) {
+            self.selectedID = nil
+        }
+        // The icon that followed the trashed ones, else the one before.
+        if selectedIDs.isEmpty, let firstPlace {
+            let left = visibleBefore.filter { !idSet.contains($0.id) }
+            if !left.isEmpty {
+                let next = left[min(firstPlace, left.count - 1)]
+                selectedID = next.id
+                selectedIDs = [next.id]
+                selectionAnchorID = next.id
+            }
+        } else if selectedID == nil {
+            selectedID = visibleBefore.first { selectedIDs.contains($0.id) }?.id
         }
         await reload()
-        statusText = trashedCount == 0 ? "Icon removed from metadata" : "Moved icon to Trash"
+        // reload() keeps the Name field for the same icon; a new one needs
+        // its own name and crop.
+        if selectedID != primaryBefore { syncCropDraft(resetCrop: true) }
+        if ids.count > 1 {
+            statusText = "Moved \(ids.count) icons to Trash"
+        } else {
+            statusText = trashedCount == 0 ? "Icon removed from metadata" : "Moved icon to Trash"
+        }
 
         registerUndo { [weak self] in
             guard let self else { return false }
-            // Something new may have taken the name since (an import, a
-            // rename). Then nothing is restored: the icon stays in the
-            // Trash and the new one keeps its files and metadata.
+            // Something new may have taken a name since (an import, a
+            // rename). Then nothing is restored: the icons stay in the
+            // Trash and the new ones keep their files and metadata.
             let fm = FileManager.default
             guard restorePairs.allSatisfy({ fm.fileExists(atPath: $0.from.path) && !fm.fileExists(atPath: $0.to.path) }) else {
-                self.statusText = "Can't undo: \(id) is in use again. The old icon is still in the Trash."
+                self.statusText = ids.count == 1
+                    ? "Can't undo: \(ids[0]) is in use again. The old icon is still in the Trash."
+                    : "Can't undo: a name is in use again. The icons are still in the Trash."
                 return false
             }
             var restored: [(from: URL, to: URL)] = []
@@ -495,13 +677,18 @@ final class IconLibraryStore: ObservableObject {
                     return false
                 }
             }
-            self.metadata.names[id] = prevName
-            self.metadata.sources[id] = prevSource
-            self.metadata.used[id] = prevUsed
-            self.metadata.crops[id] = prevCrop
-            self.metadata.descriptions[id] = prevDescription
-            self.metadata.aliases[id] = prevAliases
-            self.restoreMemberships(of: id, prevMemberships)
+            for entry in kept {
+                self.metadata.names[entry.id] = entry.name
+                self.metadata.sources[entry.id] = entry.source
+                self.metadata.used[entry.id] = entry.used
+                self.metadata.crops[entry.id] = entry.crop
+                self.metadata.descriptions[entry.id] = entry.description
+                self.metadata.aliases[entry.id] = entry.aliases
+                self.metadata.tags[entry.id] = entry.tags
+            }
+            for membership in memberships {
+                self.restoreMemberships(of: membership.iconID, [(membership.collectionID, membership.index)])
+            }
             do {
                 try self.saveMetadata(self.metadata)
             } catch {
@@ -510,8 +697,12 @@ final class IconLibraryStore: ObservableObject {
                 return false
             }
             await self.reload()
-            self.selectedID = id
-            self.selectedIDs = [id]
+            let back = self.visibleItems.map(\.id).filter(idSet.contains)
+            self.selectedID = back.first ?? ids[0]
+            self.selectedIDs = back.isEmpty ? [ids[0]] : Set(back)
+            self.selectionAnchorID = self.selectedID
+            self.keepsEmptySelection = false
+            self.syncCropDraft(resetCrop: true)
             return true
         }
     }
@@ -519,23 +710,45 @@ final class IconLibraryStore: ObservableObject {
     /// Settings key: Move to Trash asks first. On until "Do not ask again".
     static let confirmsTrashKey = "confirmsMoveToTrash"
 
-    /// The icon the "Move to Trash?" question is about, while it is up.
+    /// The "Move to Trash?" question: the icon's name, or how many.
     var trashConfirmationTitle: String {
-        "Move “\(trashCandidate?.displayName ?? "")” to the Trash?"
+        trashCandidates.count == 1
+            ? "Move \u{201C}\(trashCandidates[0].displayName)\u{201D} to the Trash?"
+            : "Move \(trashCandidates.count) Icons to the Trash?"
+    }
+
+    var trashConfirmationMessage: String {
+        trashCandidates.count == 1
+            ? "Its sizes, export and original go with it. ⌘Z puts it back until your next change; after that it is in the Finder Trash."
+            : "Their sizes, exports and originals go with them. ⌘Z puts them all back until your next change; after that they are in the Finder Trash."
     }
 
     /// Every Move to Trash goes through here: it asks first unless she
     /// turned the question off, since the one undo is easily replaced.
-    func requestTrash(_ item: IconItem) {
-        if UserDefaults.standard.object(forKey: Self.confirmsTrashKey) as? Bool ?? true {
-            trashCandidate = item
+    /// `alwaysAsk` is for the plain Delete key, the easy one to hit by
+    /// accident: it asks even then.
+    func requestTrash(_ items: [IconItem], alwaysAsk: Bool = false) {
+        guard !items.isEmpty else { return }
+        if alwaysAsk || UserDefaults.standard.object(forKey: Self.confirmsTrashKey) as? Bool ?? true {
+            trashQuestionAlwaysAsks = alwaysAsk
+            trashCandidates = items
         } else {
-            Task { await moveIconToTrash(item) }
+            Task { await moveIconsToTrash(items) }
         }
     }
 
-    /// Puts the sliders back to the defaults — no zoom, centred, Apple's
-    /// icon-grid roundness. Like every crop change it is a draft until Save.
+    func requestTrash(_ item: IconItem) {
+        requestTrash([item])
+    }
+
+    /// The icons a Trash or Remove acts on: the selection the grid shows.
+    var actionItems: [IconItem] {
+        let many = selectedItems
+        return many.isEmpty ? [selectedItem].compactMap { $0 } : many
+    }
+
+    /// Puts the sliders back to the defaults — no zoom, centred, Apple's macOS 26
+    /// icon roundness. Like every crop change it is a draft until Save.
     func resetSelectedCrop() {
         cropSettings = .default
     }
@@ -545,6 +758,8 @@ final class IconLibraryStore: ObservableObject {
             statusText = "Select an icon first"
             return false
         }
+        // A crop is one icon's: with several selected there is nothing to save.
+        guard selectedIDs.count <= 1 else { return false }
 
         return await saveCrop(for: item, name: cropDraftName, settings: cropSettings)
     }
@@ -571,8 +786,16 @@ final class IconLibraryStore: ObservableObject {
                 id = try moveIcon(item.id, to: clean)
                 moved = id != item.id
                 // The files are under the new name now; the metadata on disk
-                // must say so before anything else can fail.
-                if moved { try saveMetadata(metadata) }
+                // must say so before anything else can fail. If it cannot,
+                // the files go back, so names, crop, tags and collections
+                // still match them (as a batch rename does).
+                if moved {
+                    do { try saveMetadata(metadata) } catch {
+                        let restored = revertRename(old: item.id, new: id)
+                        moved = false
+                        throw NamingSaveFailure(icon: item.id, underlying: error, restored: restored)
+                    }
+                }
             }
 
             let composer = IconComposerService()
@@ -625,11 +848,23 @@ final class IconLibraryStore: ObservableObject {
                 )
             }
 
+            // ⌘Z can take back a save that changed the crop and nothing else:
+            // the original is kept, so the earlier crop renders from it again.
+            // A save that renamed, started over or came from Icon Composer
+            // stays without one (its files moved or its original changed).
+            let earlierCrop = metadata.crops[id]
+            let cropOnly = !moved && !hasDocument && cropDraftSource == nil
             clearUndo()
             metadata.names[id] = id
             // The whole crop is kept, for this icon alone, so it reopens exactly
             // as it was saved. Nothing is stored for the defaults.
             metadata.crops[id] = hasDocument || settings.isDefault ? nil : settings
+            if cropOnly {
+                registerUndo { [weak self] in
+                    guard let self else { return false }
+                    return await self.restoreCrop(earlierCrop, of: id)
+                }
+            }
 
             try saveMetadata(metadata)
             await reload()
@@ -655,6 +890,40 @@ final class IconLibraryStore: ObservableObject {
         }
     }
 
+    /// Renders `id` again from its original with `crop` (nil: the default)
+    /// and keeps that crop: the undo of a crop save.
+    private func restoreCrop(_ crop: CropSettings?, of id: String) async -> Bool {
+        let settings = crop ?? .default
+        do {
+            let original = try ensureOriginal(forID: id)
+            try IconCropRenderer().renderIconSet(
+                sourceURL: original,
+                name: id,
+                settings: settings,
+                outputURL: outputURL,
+                collectionURL: collectionURL
+            )
+            metadata.crops[id] = settings.isDefault ? nil : settings
+            try saveMetadata(metadata)
+        } catch {
+            statusText = "Could not undo the save: \(error.localizedDescription)"
+            return false
+        }
+        await reload()
+        if selectedID == id {
+            cropSettings = settings
+            cropDraftSource = nil
+        }
+        return true
+    }
+
+    /// The icons of a grid drag that began in the last half minute, once.
+    func takeGridDrag() -> [String]? {
+        defer { gridDrag = nil }
+        guard let drag = gridDrag, Date().timeIntervalSince(drag.at) < 30, !drag.ids.isEmpty else { return nil }
+        return drag.ids
+    }
+
     func importImages(from urls: [URL]) async {
         let supportedExtensions = Set(["png", "jpg", "jpeg", "webp", "heic", "tif", "tiff"])
         let imageURLs = urls.filter { supportedExtensions.contains($0.pathExtension.lowercased()) }
@@ -674,25 +943,16 @@ final class IconLibraryStore: ObservableObject {
         var importedIDs: [String] = []
         var failedFiles: [String] = []
         let service = RenameSuggestionService()
+        // Every icon shows at once under its cleaned file name; Apple
+        // Intelligence names them afterwards, one by one (nameImportedIcons).
         let useAI = namesNewIconsWithAI && RenameSuggestionService.availability.isReady
 
-        for (index, sourceURL) in imageURLs.enumerated() {
+        for sourceURL in imageURLs {
             var copiedURL: URL?
             do {
                 let doneURL = try copySourceToDone(sourceURL, preferredName: sourceURL.lastPathComponent)
                 copiedURL = doneURL
-
-                // Name the icon from the artwork itself. When Apple Intelligence
-                // is off or declines, fall back to cleaning up the file name.
-                var suggested: String?
-                if useAI {
-                    statusText = imageURLs.count == 1
-                        ? "Naming with Apple Intelligence..."
-                        : "Naming \(index + 1) of \(imageURLs.count)..."
-                    suggested = await service.suggestedName(forImageAt: doneURL)
-                }
-                let base = suggested ?? service.suggestedName(forFileName: sourceURL.lastPathComponent)
-                let name = uniqueName(base: base)
+                let name = uniqueName(base: service.suggestedName(forFileName: sourceURL.lastPathComponent))
 
                 try IconCropRenderer().renderIconSet(
                     sourceURL: doneURL,
@@ -724,13 +984,17 @@ final class IconLibraryStore: ObservableObject {
                 selectedIDs = [selectedID]
             }
             syncCropDraft(resetCrop: true)
-            let imported = importedIDs.count == 1 ? "Imported 1 icon" : "Imported \(importedIDs.count) icons"
+            var imported = importedIDs.count == 1 ? "Imported 1 icon" : "Imported \(importedIDs.count) icons"
+            if useAI, !importedIDs.isEmpty {
+                imported += importedIDs.count == 1 ? "; naming it" : "; naming them"
+            }
             if failedFiles.isEmpty {
                 statusText = imported
             } else {
                 let names = failedFiles.prefix(3).joined(separator: ", ") + (failedFiles.count > 3 ? "…" : "")
                 statusText = "\(imported). Could not import \(failedFiles.count): \(names)"
             }
+            if useAI { nameImportedIcons(importedIDs) }
         } catch {
             statusText = error.localizedDescription
         }
@@ -1022,7 +1286,7 @@ final class IconLibraryStore: ObservableObject {
     }
 
     @discardableResult
-    private func persistAndReload(selecting id: String) async -> Bool {
+    func persistAndReload(selecting id: String) async -> Bool {
         do {
             try saveMetadata(metadata)
             await reload()
@@ -1039,7 +1303,7 @@ final class IconLibraryStore: ObservableObject {
         }
     }
 
-    private func syncCropDraft(resetCrop: Bool, previousName: String? = nil) {
+    func syncCropDraft(resetCrop: Bool, previousName: String? = nil) {
         // A reload that keeps the same icon selected leaves a name she is
         // typing alone; only a different icon gets a fresh Name field.
         if resetCrop || previousName == nil || cropDraftName == previousName {
@@ -1052,8 +1316,27 @@ final class IconLibraryStore: ObservableObject {
         }
     }
 
+    /// The file on disk is not the one last read or written here.
+    var changedOutside: Bool {
+        guard let metadataSyncDate, let date = metadataFileDate() else { return false }
+        return date != metadataSyncDate
+    }
+
+    /// Reads a file changed outside the app, if it was. Cheap otherwise: the
+    /// window calls it each time it becomes active.
+    func reloadIfChangedOutside() async {
+        if changedOutside { await reload() }
+    }
+
+    private func reloadAfterOutsideChange() async {
+        await reload()
+        statusText = MetadataError.changedOutside.localizedDescription
+    }
+
+    /// Read fresh each time: `URL.resourceValues` keeps the first answer on
+    /// the URL, which hid every outside change from the date check.
     private func metadataFileDate() -> Date? {
-        (try? metadataURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        (try? FileManager.default.attributesOfItem(atPath: metadataURL.path))?[.modificationDate] as? Date
     }
 
     /// A missing library folder that has come back (the drive plugged in) is
@@ -1108,10 +1391,6 @@ final class IconLibraryStore: ObservableObject {
         return decoded
     }
 
-    func sourceURL(for item: IconItem) throws -> URL {
-        try sourceURL(forID: item.id, sourceFile: item.sourceFile)
-    }
-
     /// The image a save renders from. Save must use the same image the preview
     /// displays; originals can have different padding/canvas.
     func sourceURL(forID id: String, sourceFile: String?) throws -> URL {
@@ -1139,6 +1418,12 @@ final class IconLibraryStore: ObservableObject {
 
     func saveMetadata(_ metadata: IconMetadata) throws {
         if let writeBlocker { throw writeBlocker }
+        // Never write the copy in memory over a newer file: read that one in
+        // instead, and let the change be made again on top of it.
+        if changedOutside {
+            Task { await reloadAfterOutsideChange() }
+            throw MetadataError.changedOutside
+        }
         backups.snapshot()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1169,7 +1454,9 @@ final class IconLibraryStore: ObservableObject {
             .filter { $0.pathExtension.lowercased() == "png" && $0.lastPathComponent.hasSuffix("_1024.png") }
             .map { url in
                 let id = String(url.deletingPathExtension().lastPathComponent.dropLast("_1024".count))
-                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                // Read once (the listing prefetched both), used for the date
+                // and the revision.
+                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
                 let outputFolder = outputURL.appendingPathComponent(id, isDirectory: true)
 
                 // Only Icon Composer icons have a dark rendition; a cropped PNG
@@ -1189,9 +1476,8 @@ final class IconLibraryStore: ObservableObject {
                 return IconItem(
                     id: id,
                     displayName: metadata.names[id] ?? id,
-                    fileName: url.lastPathComponent,
                     imageURL: url,
-                    imageRevision: imageRevision(for: url),
+                    imageRevision: Self.imageRevision(values),
                     outputFolderURL: outputFolder,
                     sourceFile: metadata.sources[id],
                     isUsed: metadata.used[id] ?? false,
@@ -1221,8 +1507,7 @@ final class IconLibraryStore: ObservableObject {
             .replacingOccurrences(of: #"^[.\s]+"#, with: "", options: .regularExpression)
     }
 
-    private func imageRevision(for url: URL) -> String {
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+    private static func imageRevision(_ values: URLResourceValues?) -> String {
         let modified = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
         let size = values?.fileSize ?? 0
         return "\(modified)-\(size)"
@@ -1246,4 +1531,12 @@ struct MetadataRestoreOffer: Equatable {
         let syncing = fileMissing ? " If it is only still syncing from the cloud, choose Not Now and press ⌘R once it is back." : ""
         return "It holds every icon's name, crop and collection. Restore the newest backup, from \(dateText)?\(kept)\(syncing)"
     }
+}
+
+/// The inspector's crop and name while they are being edited (see
+/// `IconLibraryStore.draft`).
+@MainActor
+final class CropDraft: ObservableObject {
+    @Published var settings = CropSettings.default
+    @Published var name = ""
 }
